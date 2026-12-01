@@ -1148,8 +1148,17 @@ int wd279x_write_byte(st_WD279X *chip, int i_addroffset, uint8_t *io_data)
                         || ssize_bytes == 0
                         || ssize_bytes > WD279X_BUFFER_SIZE)
                     {
+                        /* Konec stopy - další sektor v pořadí neexistuje.
+                         * Jako u čtení (DATA v wd279x_read_byte): RNF
+                         * PŘECHODNĚ, 1x BUSY+RNF (0x11), pak 0x00. Skutečný
+                         * WD279x další sektor hledá dál (BUSY) až do Force
+                         * Interruptu nebo 5 otáček. MZ-800 Disk BASIC 2Z046
+                         * při SAVE přes víc stop hned po přenosu posledního
+                         * sektoru stopy čte stav, chce BUSY a pak dá Force
+                         * Interrupt; s RNF bez BUSY hlásil "Unformat error". */
                         chip->regSECTOR--;
-                        chip->regSTATUS = WDST_T2_RNF;
+                        chip->regSTATUS = WDST_BUSY | WDST_T2_RNF;
+                        chip->pending_rnf_end = 1;
                         chip->intrq_active = 1;
                     }
                     else

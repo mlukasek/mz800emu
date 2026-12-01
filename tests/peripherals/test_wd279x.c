@@ -380,6 +380,52 @@ void test_wd279x_write_track_invalid_size_code ( void ) {
 }
 
 
+/* ================================================================
+ * WRITE SECTOR multi - konec stopy.
+ * ================================================================ */
+
+/**
+ * @brief Vícesektorový zápis od posledního sektoru stopy: po přenosu sektoru
+ *        jednou BUSY+RNF, pak 0x00 (jako konec stopy u čtení).
+ *
+ * MZ-800 Disk BASIC 2Z046 zapisuje stopu příkazem B4h (WRITE SECTOR multi)
+ * a hned po přenosu každého sektoru čte stav: bez BUSY hlásí chybu. Za
+ * posledním sektorem stopy skutečný WD279x hledá další sektor (BUSY) a Disk
+ * BASIC ho ukončí Force Interruptem. Emulace dřív dala hned RNF bez BUSY
+ * a SAVE přes víc stop končil "Unformat error".
+ */
+void test_wd279x_write_multi_end_of_track ( void ) {
+    TEST_ASSERT_TRUE ( wt_prepare_drive ( ) );
+    st_HANDLER *h = &s_drives[0].handler;
+
+    s_chip.regSECTOR = 16;                     /* poslední sektor stopy (16 x 256 B) */
+    uint8_t b = 0xB4;                          /* WRITE SECTOR multi jako Disk BASIC */
+    wd279x_write_byte ( &s_chip, FDCPORT_CMDSTS, &b );
+    uint8_t st = 0;
+    wd279x_read_byte ( &s_chip, FDCPORT_CMDSTS, &st );
+    TEST_ASSERT_EQUAL_HEX8 ( WDST_BUSY | WDST_T2_DRQ, st & ( WDST_BUSY | WDST_T2_DRQ ) );
+
+    uint16_t i;
+    for ( i = 0; i < 256; i++ ) {
+        b = 0x5A;
+        wd279x_write_byte ( &s_chip, FDCPORT_DATA, &b );
+    }
+
+    wd279x_read_byte ( &s_chip, FDCPORT_CMDSTS, &st );
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE ( WDST_BUSY, st & WDST_BUSY, "BUSY right after the last sector of the track" );
+    wd279x_read_byte ( &s_chip, FDCPORT_CMDSTS, &st );
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE ( 0x00, st, "then the command has ended" );
+    TEST_ASSERT_EQUAL_UINT8 ( 16, s_chip.regSECTOR );
+
+    uint8_t data[256];
+    memset ( data, 0, sizeof ( data ) );
+    TEST_ASSERT_EQUAL_INT ( EXIT_SUCCESS, dsk_read_sector ( h, 0, 16, data ) );
+    for ( i = 0; i < 256; i++ ) {
+        TEST_ASSERT_EQUAL_HEX8 ( 0x5A, data[i] );
+    }
+}
+
+
 /* === MAIN === */
 
 int main ( int argc, char *argv[] )
@@ -400,6 +446,8 @@ int main ( int argc, char *argv[] )
     RUN_TEST ( test_wd279x_write_track_512 );
     RUN_TEST ( test_wd279x_write_track_1024 );
     RUN_TEST ( test_wd279x_write_track_invalid_size_code );
+
+    RUN_TEST ( test_wd279x_write_multi_end_of_track );
 
     int result = UNITY_END ( );
     mztest_teardown ( );
