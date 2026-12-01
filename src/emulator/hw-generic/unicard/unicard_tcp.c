@@ -39,6 +39,11 @@ typedef int SOCKET;
 #endif
 
 #include "unicard_tcp.h"
+#include "replay.h"
+
+/* The step-back history (replay.h) ends at the card's network: what the card sends a step back cannot take back,
+ * and what it receives (data, connection state, DNS answers) would differ when the program runs again. */
+#define TCP_NOTE_CUT() replay_hist_note_cut ( "unicard_net" )
 
 static struct {
     SOCKET sock;
@@ -50,6 +55,7 @@ static struct {
     uint8_t dns_state;
     uint8_t dns_ip[4];
     uint8_t dns_asked;      /* a name (not a numeric address): the next DNSRES still RESOLVING */
+    uint8_t dns_net;        /* the last result came from the DNS server (a name), not from a numeric address */
 } s_tcp = { INVALID_SOCKET, UNICARD_TCP_NONE };
 
 
@@ -128,6 +134,7 @@ void unicard_tcp_set_port ( uint16_t port ) {
 
 
 void unicard_tcp_open ( void ) {
+    TCP_NOTE_CUT ( );
     tcp_drop ( UNICARD_TCP_NONE );
     s_tcp.rx_len = 0;
     if ( !tcp_net_init ( ) ) {
@@ -162,11 +169,13 @@ void unicard_tcp_open ( void ) {
 
 
 void unicard_tcp_close ( void ) {
+    if ( ( s_tcp.sock != INVALID_SOCKET ) || ( s_tcp.state != UNICARD_TCP_NONE ) ) TCP_NOTE_CUT ( );
     tcp_drop ( UNICARD_TCP_NONE );
 }
 
 
 void unicard_tcp_status ( uint8_t *out ) {
+    if ( s_tcp.state != UNICARD_TCP_NONE ) TCP_NOTE_CUT ( );
     tcp_pump ( );
     out[0] = ( s_tcp.state == UNICARD_TCP_CONNECTED ) ? 1 : 0;
     out[1] = s_tcp.state;
@@ -179,6 +188,7 @@ void unicard_tcp_status ( uint8_t *out ) {
 
 
 int unicard_tcp_recv ( uint8_t *dst, int max ) {
+    if ( s_tcp.state != UNICARD_TCP_NONE ) TCP_NOTE_CUT ( );
     tcp_pump ( );
     int n = max;
     if ( n > s_tcp.rx_len ) n = s_tcp.rx_len;
@@ -191,6 +201,7 @@ int unicard_tcp_recv ( uint8_t *dst, int max ) {
 
 
 void unicard_tcp_send ( const uint8_t *data, int len ) {
+    if ( s_tcp.state != UNICARD_TCP_NONE ) TCP_NOTE_CUT ( );
     tcp_pump ( );
     if ( s_tcp.state != UNICARD_TCP_CONNECTED ) return;
     while ( len > 0 ) {
@@ -216,6 +227,7 @@ void unicard_dns_request ( const char *name ) {
     struct addrinfo hints, *res = NULL;
     memset ( s_tcp.dns_ip, 0, 4 );
     s_tcp.dns_asked = 0;
+    s_tcp.dns_net = 0;
     if ( !name || !name[0] ) {
         s_tcp.dns_state = UNICARD_DNS_BAD_ARGS;
         return;
@@ -231,6 +243,8 @@ void unicard_dns_request ( const char *name ) {
     if ( getaddrinfo ( name, NULL, &hints, &res ) || !res ) {
         hints.ai_flags = 0; /* a name: the card asks its DNS server (lwIP ERR_INPROGRESS) */
         s_tcp.dns_asked = 1;
+        s_tcp.dns_net = 1;
+        TCP_NOTE_CUT ( );
         res = NULL;
     };
     if ( !res && ( getaddrinfo ( name, NULL, &hints, &res ) || !res ) ) {
@@ -244,6 +258,7 @@ void unicard_dns_request ( const char *name ) {
 
 
 void unicard_dns_result ( uint8_t *out ) {
+    if ( s_tcp.dns_net ) TCP_NOTE_CUT ( );
     if ( s_tcp.dns_asked ) {
         s_tcp.dns_asked = 0;
         out[0] = UNICARD_DNS_RESOLVING; /* the firmware's dns_addr still the old one: 0.0.0.0 here */

@@ -140,6 +140,7 @@ starts right there with `begin_reason`:
 | `media_written` | the program wrote to a floppy, Quick Disk, IDE8, or started a tape recording into a file |
 | `reset` | a reset that the history did not record (in a pause, from the debugger, starting an MZF) |
 | `unicard_sd`, `qdisk_virtual`, `printer` | a write to the Unicard SD card, to a virtual Quick Disk directory, printer output into a file |
+| `unicard_net` | the Unicard's network: TCP (open, send, receive, status of a connection), DNS of a name, NET with the relay link or a room in use, a request to an FTP server and its result |
 
 A write while the emulation runs (applied at the next frame boundary) and
 a write in a pause **at** a frame boundary (after `emu_run(frames=N)`) are

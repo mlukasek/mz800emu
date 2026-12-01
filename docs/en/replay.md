@@ -319,8 +319,9 @@ place; a step back cannot cross it. The history ends at: a change of
 devices and media, a change of settings, loading a snapshot, a
 breakpoint action `poke` or `set`, the program writing to a floppy, Quick
 Disk or IDE8 disk, the start of a tape recording into a file, a reset in a
-pause, a write to the Unicard SD card, to a virtual Quick Disk directory
-and printer output into a file. A write while the emulation runs and in a
+pause, a write to the Unicard SD card, the Unicard's network traffic (TCP,
+DNS, NET, FTP), a write to a virtual Quick Disk directory and printer
+output into a file. A write while the emulation runs and in a
 pause at a frame boundary (after running a number of frames) is kept and
 a step back repeats it, as well as a reset while running. While Freeze
 Bytes are set or the plotter works, the history does not run. While an

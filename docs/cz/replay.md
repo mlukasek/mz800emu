@@ -299,8 +299,9 @@ a od toho místa začne nová; krok zpět přes takové místo nejde. Historii
 ukončí: zásah do zařízení a médií, změna nastavení,
 načtení snapshotu, akce breakpointu `poke` a `set`, zápis programu na
 disketu, Quick Disk nebo disk IDE8, začátek nahrávání na kazetu do
-souboru, reset v pauze, zápis na SD kartu Unicardu, do adresáře
-virtuálního Quick Disku a výstup tiskárny do souboru. Zápis za běhu
+souboru, reset v pauze, zápis na SD kartu Unicardu, síťová komunikace
+Unicardu (TCP, DNS, NET, FTP), zápis do adresáře virtuálního Quick Disku
+a výstup tiskárny do souboru. Zápis za běhu
 emulace a v pauze na hranici snímku (po běhu na počet snímků) se
 zapamatuje a krok zpět ho zopakuje, stejně jako reset za běhu. Dokud jsou
 nastavené Freeze Bytes nebo pracuje plotter, historie neběží. Při záznamu

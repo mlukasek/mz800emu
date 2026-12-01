@@ -952,8 +952,9 @@ if(Python3_FOUND)
         SKIP_RETURN_CODE 77
     )
 
-    # Unicard uc3 v0.37: MOUNT, SETCONFIG a COPY zapíší na SD kartu a osu
-    # historie ukončí (řez unicard_sd); krok zpět za zápis nevede. Bez binárky 77.
+    # Unicard uc3 v0.37: MOUNT, SETCONFIG a COPY zapíší na SD kartu (řez
+    # unicard_sd), DNS jména, TCPOPEN a NETCREATE jdou do sítě (řez unicard_net,
+    # soket testu na 127.0.0.1); krok zpět za řez nevede. Bez binárky 77.
     add_test(
         NAME    mcp_unicard_history
         COMMAND ${Python3_EXECUTABLE}

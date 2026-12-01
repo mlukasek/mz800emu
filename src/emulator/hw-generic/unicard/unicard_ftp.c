@@ -674,6 +674,9 @@ static st_FTPREQ* req_new ( int op, const char *path, int *err ) {
 
 
 static int req_start ( st_FTPREQ *r ) {
+    /* The step-back history (replay.h) ends at the FTP server: a step back cannot take back a request, and the
+     * answer (and when it comes) would differ when the program runs again. */
+    replay_hist_note_cut ( "unicard_net" );
     s_req = r;
     r->thread = g_thread_new ( "unicard-ftp", ftp_thread, r );
     return 0;
@@ -739,6 +742,7 @@ int unicard_ftpc_result ( char *list, size_t max, int *len ) {
     st_FTPREQ *r = s_req;
     *len = 0;
     if ( !r ) return CLOUD_ERR_FAILED;
+    replay_hist_note_cut ( "unicard_net" );   /* the state of the request comes from the server */
     if ( !g_atomic_int_get ( &r->done ) ) return -1;
     int res = g_atomic_int_get ( &r->result );
     if ( ( OP_LIST == r->op ) && !res && list ) {
@@ -754,6 +758,7 @@ int unicard_ftpc_result ( char *list, size_t max, int *len ) {
 
 uint8_t unicard_ftpc_percent ( void ) {
     st_FTPREQ *r = s_req;
+    if ( r ) replay_hist_note_cut ( "unicard_net" );
     if ( !r || !r->total ) return 0;
     guint64 p = r->moved * 100 / r->total;
     return ( p > 99 ) ? 99 : (uint8_t) p;
@@ -763,6 +768,7 @@ uint8_t unicard_ftpc_percent ( void ) {
 void unicard_ftpc_cancel ( void ) {
     st_FTPREQ *r = s_req;
     if ( !r ) return;
+    replay_hist_note_cut ( "unicard_net" );
     s_req = NULL;
     g_atomic_int_set ( &r->cancel, 1 );
     if ( g_atomic_int_get ( &r->done ) ) {

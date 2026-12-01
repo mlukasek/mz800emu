@@ -50,6 +50,7 @@ typedef int SOCKET;
 #include "unicard_ini.h"
 #include "unimgr_commands.h"
 #include "unicard_net.h"
+#include "replay.h"
 
     /* NETSTATUS byte 0 */
 #define NET_ST_NOLINK 0
@@ -795,10 +796,20 @@ static int start_pending ( uint8_t cmd, const char *line, const char *path ) {
 }
 
 
+/* The relay link or a room is in use: the state the commands report comes from the relay. */
+static int net_live ( void ) {
+    return ( CONN_NONE != s_link.conn ) || ( s_room.state >= NET_ST_INROOM ) || s_room.pending_cmd;
+}
+
+
 int unicard_net_exec ( uint8_t cmd, const uint8_t *p, uint8_t *out, int *out_len ) {
     char line[NET_LINE];
     *out_len = 0;
+    int live = net_live ( );
     unicard_net_pump ( );
+    /* The step-back history (replay.h) ends: what goes to the relay a step back cannot take back, what comes
+     * from it would differ when the program runs again. NETCREATE and NETJOIN open the link. */
+    if ( live || net_live ( ) || ( cmdNETCREATE == cmd ) || ( cmdNETJOIN == cmd ) ) replay_hist_note_cut ( "unicard_net" );
 
     switch ( cmd ) {
         case cmdNETSTATUS:
@@ -940,6 +951,7 @@ int unicard_net_exec ( uint8_t cmd, const uint8_t *p, uint8_t *out, int *out_len
 
 int unicard_net_async_poll ( uint8_t *out, int *out_len ) {
     *out_len = 0;
+    if ( s_room.pending_cmd ) replay_hist_note_cut ( "unicard_net" );  /* waits for the relay */
     unicard_net_pump ( );
     if ( !s_room.pending_cmd ) return 1;
     if ( !s_room.pending_done ) return 0;
@@ -958,6 +970,7 @@ void unicard_net_cancel ( void ) {
 
 
 void unicard_net_reset ( void ) {
+    if ( net_live ( ) ) replay_hist_note_cut ( "unicard_net" );   /* leaves the room, closes the link */
     relay_close ( );
     memset ( &s_room, 0, sizeof ( s_room ) );
     s_room.slots = NET_SLOTS;
