@@ -3200,7 +3200,7 @@ static void uc_recv_rev(char *buf, size_t size)
         if (b == 0x0d) break;
         buf[n++] = (char)b;
     }
-    buf[n] = ' ';
+    buf[n] = '\0';
 }
 
 
