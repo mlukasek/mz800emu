@@ -926,6 +926,41 @@ void test_unicard_uc3_wait_states(void)
 }
 
 
+/* Bez složky cloudu bere uc3 v0.37 cloud: ze skutečného serveru jako karta (INI cloud_net, výchozí 1;
+ * MZ800EMU_UNICARD_CLOUD_NET má přednost): INFO hlásí cloud dostupný a LISTVOL ho uvede. Požadavek na server se
+ * tu neposílá (síť zkouší E2E test mcp_unicard_cloud_http s místním serverem). */
+void test_unicard_cloud_net_default_rev2(void)
+{
+    MZTEST_REQUIRE_LEVEL(MZTEST_LEVEL_UNIT);
+
+    uint8_t info[16];
+    char out[64];
+    size_t n = 0;
+    g_unsetenv("MZ800EMU_UNICARD_CLOUD");
+    unicard_set_cloud_dir("");
+    unicard_set_api_rev2(1);
+    g_unsetenv("MZ800EMU_UNICARD_CLOUD_NET");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, unicard_cloud_net(), "bez složky: cloud přes síť (výchozí cloud_net 1)");
+    uc_send_cmd(cmdRESET);
+    uc_send_cmd(cmdINFO);
+    for (int i = 0; i < 16; i++) info[i] = uc_recv_data();
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE(0x01, info[3] & 0x01, "cloud přes síť: INFO [3] bit 0 = 1");
+    uc_send_cmd(cmdLISTVOL);
+    while ((n < sizeof(out) - 1) && (uc_master_status() & UNICARD_STS_DOUTRQ)) out[n++] = (char)uc_recv_data();
+    out[n] = 0;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, strncmp(out, "sd:\rcloud:\r", 11), "LISTVOL s cloudem přes síť");
+
+    g_setenv("MZ800EMU_UNICARD_CLOUD_NET", "0", TRUE);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, unicard_cloud_net(), "MZ800EMU_UNICARD_CLOUD_NET=0: bez sítě");
+    g_setenv("MZ800EMU_UNICARD_CLOUD", s_test_sd_root, TRUE);
+    g_setenv("MZ800EMU_UNICARD_CLOUD_NET", "1", TRUE);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, unicard_cloud_net(), "složka cloudu má přednost před sítí");
+    g_unsetenv("MZ800EMU_UNICARD_CLOUD");
+    g_setenv("MZ800EMU_UNICARD_CLOUD_NET", "0", TRUE);
+    unicard_set_api_rev2(0);
+}
+
+
 /* Složka cloudu z INI cloud_dir, když proměnná prostředí chybí; proměnná má přednost. */
 void test_unicard_cloud_dir_ini_rev2(void)
 {
@@ -4769,6 +4804,9 @@ int main(int argc, char *argv[])
 {
     mztest_parse_args(argc, argv);
     mztest_init();
+    /* Unit testy na internet nesmějí: bez složky cloudu by uc3 v0.37 bral cloud: ze serveru
+     * (api.mzpico.com). Výchozí zapnutí zkouší jen test_unicard_cloud_net_default_rev2 (bez požadavku). */
+    g_setenv("MZ800EMU_UNICARD_CLOUD_NET", "0", TRUE);
 
     UNITY_BEGIN();
     RUN_TEST(test_unicard_setup_creates_sd_structure);
@@ -4784,6 +4822,7 @@ int main(int argc, char *argv[])
     RUN_TEST(test_unicard_dns_resolving);
     RUN_TEST(test_unicard_uc3_wait_states);
     RUN_TEST(test_unicard_cloud_dir_ini_rev2);
+    RUN_TEST(test_unicard_cloud_net_default_rev2);
     RUN_TEST(test_unicard_cmdTELL);
     RUN_TEST(test_unicard_cmdSTAT_file);
     RUN_TEST(test_unicard_cmdSTAT_dir);

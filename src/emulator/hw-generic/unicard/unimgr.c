@@ -249,6 +249,7 @@
 #include "unimgr.h"
 #include "unicard_tcp.h"
 #include "unicard_ftp.h"
+#include "unicard_cloud.h"
 #include "unicard_net.h"
 #include "unicard_opencpu.h"
 #include "mzarch/mzarch.h"
@@ -892,15 +893,18 @@ static struct {
     uint8_t dir; // proud záznamů výpisu (stav bit 2)
     uint8_t mode; // režim OPEN
     uint8_t cmd; // UNIMGR_CLOUD_CMD: příkaz (cmdMKDIR, cmdUNLINK, cmdRENAME)
-    uint8_t real; // ftp: na skutečném serveru (unicard_ftp.c): výsledek dá jeho vlákno
+    uint8_t real; // skutečný server: výsledek dá jeho vlákno (UNIMGR_REAL_FTP, UNIMGR_REAL_CLOUD), 0 = ne
     char stat[256]; // UNIMGR_CLOUD_STAT: hledané jméno
     uint16_t len, pos;
     char list[8192];
 } s_cloud;
 
+#define UNIMGR_REAL_FTP     1       // ftp: na skutečném serveru (unicard_ftp.c)
+#define UNIMGR_REAL_CLOUD   2       // cloud: na skutečném serveru (unicard_cloud.c, HTTP)
 
-/* Svazek cloud: má firmware 0.37 vždy (UC_INFO_CLOUD). Dostupný (síť a server) je jen s nastavenou
- * MZ800EMU_UNICARD_CLOUD a existující složkou, jinak chyba 7 s kódem 1 jako karta bez sítě. */
+
+/* Svazek cloud: má firmware 0.37 vždy (UC_INFO_CLOUD). Dostupný je se složkou cloudu (MZ800EMU_UNICARD_CLOUD,
+ * existuje), nebo bez ní přes síť (cloud_net, unicard_cloud.c), jinak chyba 7 s kódem 1 jako karta bez sítě. */
 static int unimgr_cloud_online ( void ) {
     return unicard_get_api_rev2 ( ) && unicard_cloud_online ( );
 }
@@ -1154,7 +1158,7 @@ static void unimgr_cloud_start_dir ( const char *path ) {
                 unimgr_cloud_error ( r );
                 return;
             };
-            s_cloud.real = 1;
+            s_cloud.real = UNIMGR_REAL_FTP;
             unimgr_cloud_wait ( UNIMGR_CLOUD_DIR, 0, 0 );
             return;
         };
@@ -1166,6 +1170,16 @@ static void unimgr_cloud_start_dir ( const char *path ) {
     };
     if ( !unimgr_cloud_online ( ) ) {
         unimgr_cloud_error ( CLOUD_ERR_NOT_CONNECTED );
+        return;
+    };
+    if ( unicard_cloud_net ( ) ) { /* skutečný server (unicard_cloud.c): výpis dá vlákno */
+        int r = unicard_cloudc_list ( path );
+        if ( r ) {
+            unimgr_cloud_error ( r );
+            return;
+        };
+        s_cloud.real = UNIMGR_REAL_CLOUD;
+        unimgr_cloud_wait ( UNIMGR_CLOUD_DIR, 0, 0 );
         return;
     };
     int n = unicard_cloud_list ( path, s_cloud.list, sizeof ( s_cloud.list ) );
@@ -1180,18 +1194,18 @@ static void unimgr_cloud_start_get ( const char *src, const char *dst, uint8_t o
         unimgr_cloud_error ( CLOUD_ERR_NOT_CONNECTED );
         return;
     };
-    if ( ftp && !unicard_ftp_folder ( ) ) { /* skutečný server: stáhne vlákno rovnou do souboru */
+    if ( ftp ? !unicard_ftp_folder ( ) : unicard_cloud_net ( ) ) { /* skutečný server: stáhne vlákno rovnou do souboru */
         if ( unicard_test_readonly ( ) ) {
             g_unimgr.ff_res = FR_WRITE_PROTECTED;
             return;
         };
         char *host = unicard_jail_resolve ( dst );
-        int e = host ? unicard_ftpc_get ( src, host ) : CLOUD_ERR_FAILED;
+        int e = !host ? CLOUD_ERR_FAILED : ftp ? unicard_ftpc_get ( src, host ) : unicard_cloudc_get ( src, host );
         if ( e ) {
             unimgr_cloud_error ( e );
             return;
         };
-        s_cloud.real = 1;
+        s_cloud.real = ftp ? UNIMGR_REAL_FTP : UNIMGR_REAL_CLOUD;
         unimgr_cloud_wait ( op, 0, 0 );
         return;
     };
@@ -1274,7 +1288,7 @@ static void unimgr_ftp_start_put ( const char *src, const char *dst ) {
             unimgr_cloud_error ( e );
             return;
         };
-        s_cloud.real = 1;
+        s_cloud.real = UNIMGR_REAL_FTP;
         unimgr_cloud_wait ( UNIMGR_CLOUD_PUT, 0, 0 );
         return;
     };
@@ -1301,7 +1315,7 @@ static void unimgr_ftp_cmd ( uint8_t cmd, int what, const char *path, const char
             unimgr_cloud_error ( e );
             return;
         };
-        s_cloud.real = 1;
+        s_cloud.real = UNIMGR_REAL_FTP;
         unimgr_cloud_wait ( UNIMGR_CLOUD_CMD, 0, 0 );
         return;
     };
@@ -1383,9 +1397,10 @@ static void unimgr_ftp_stat_done ( void ) {
 /* Při čtení stavu: čekání na výpis, další kus stahování, výsledek. */
 static void unimgr_cloud_poll ( void ) {
     int real_done = 0;
-    if ( s_cloud.real ) { /* ftp: na skutečném serveru: hotové vlákno */
+    if ( s_cloud.real ) { /* ftp: nebo cloud: na skutečném serveru: hotové vlákno */
         int len = 0;
-        int r = unicard_ftpc_result ( s_cloud.list, sizeof ( s_cloud.list ), &len );
+        int r = ( UNIMGR_REAL_CLOUD == s_cloud.real ) ? unicard_cloudc_result ( s_cloud.list, sizeof ( s_cloud.list ), &len )
+                                                      : unicard_ftpc_result ( s_cloud.list, sizeof ( s_cloud.list ), &len );
         if ( r < 0 ) return;
         s_cloud.real = 0;
         s_cloud.wait = 0;
@@ -1450,7 +1465,11 @@ static void unimgr_cloud_poll ( void ) {
 
 static void unimgr_cloud_cancel ( void ) {
     if ( s_cloud.real ) {
-        unicard_ftpc_cancel ( );
+        if ( UNIMGR_REAL_CLOUD == s_cloud.real ) {
+            unicard_cloudc_cancel ( );
+        } else {
+            unicard_ftpc_cancel ( );
+        };
         s_cloud.real = 0;
     };
     if ( ( UNIMGR_CLOUD_OPEN == s_cloud.op ) || ( UNIMGR_CLOUD_COPY == s_cloud.op ) ||
@@ -2753,7 +2772,8 @@ static uint8_t unimgr_read_STATUS ( void ) {
                 /* fw 0.26: vždy 0. UC API rev 2: chybový kód podle MZPico. */
                 ret = unicard_get_api_rev2 ( ) ? unimgr_err_code ( ) : 0x00;
             } else if ( s_cloud.op ) {
-                ret = s_cloud.real ? unicard_ftpc_percent ( ) : // průběh stahování z cloudu, ftp:
+                ret = ( UNIMGR_REAL_CLOUD == s_cloud.real ) ? unicard_cloudc_percent ( ) : // průběh stahování
+                      s_cloud.real ? unicard_ftpc_percent ( ) :                             // z cloudu, ftp:
                     ( unicard_copy_active ( ) ? unicard_copy_percent ( ) : 0 );
             } else if ( unicard_copy_active ( ) ) {
                 ret = unicard_copy_percent ( ); // průběh COPY na pozadí

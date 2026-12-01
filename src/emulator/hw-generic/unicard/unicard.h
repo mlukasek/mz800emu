@@ -898,8 +898,20 @@ extern "C" {
      */
     extern const char* unicard_cloud_root ( void );
 
-    /** @brief Je cloud dostupný (složka cloudu nastavená a existuje)? Jinak emulace hlásí, že není síť. */
+    /**
+     * @brief Je cloud dostupný? Se složkou cloudu: složka existuje. Bez ní: cloud přes síť zapnutý
+     *        (unicard_cloud_net()). Jinak emulace hlásí, že není síť.
+     */
     extern int unicard_cloud_online ( void );
+
+    /**
+     * @brief Bere se cloud ze skutečného serveru (unicard_cloud.c), jako na kartě?
+     *
+     * Jen bez složky cloudu (ta má přednost: testy). Volba INI [UNICARD] cloud_net (výchozí 1),
+     * proměnná MZ800EMU_UNICARD_CLOUD_NET (0/1) má přednost. Server: CLOUDHOST v /unicard/network.cfg,
+     * prázdné = api.mzpico.com.
+     */
+    extern int unicard_cloud_net ( void );
 
     /**
      * @brief Soubor vzdálených kláves (RKEY): proměnná MZ800EMU_UNICARD_RKEY, jinak INI rkey_file.

@@ -33,6 +33,7 @@
 #include <glib/gstdio.h>
 
 #include "unicard_ftp.h"
+#include "unicard_cloud.h"
 
 // Lokalizace
 #include "i18n.h"
@@ -75,6 +76,7 @@ st_UNICARD g_unicard;
 static CFGELM *g_elm_connected;
 static CFGELM *g_elm_sd_root;
 static CFGELM *g_elm_cloud_dir;
+static CFGELM *g_elm_cloud_net;
 static CFGELM *g_elm_rkey_file;
 static CFGELM *g_elm_net_relay;
 static CFGELM *g_elm_readonly;
@@ -1181,6 +1183,8 @@ void unicard_init ( void ) {
      * vzdálených kláves (RKEY); prázdné = bez nich. Relativní cesta od složky
      * konfigurace jako sd_root. Proměnné prostředí mají přednost. */
     g_elm_cloud_dir = cfgmodule_register_new_element ( cmod, "cloud_dir", CFGENTYPE_TEXT, "" );
+    /* Bez složky cloudu: cloud ze skutečného serveru jako na kartě (1, výchozí), nebo bez sítě (0). */
+    g_elm_cloud_net = cfgmodule_register_new_element ( cmod, "cloud_net", CFGENTYPE_BOOL, 1 );
     g_elm_rkey_file = cfgmodule_register_new_element ( cmod, "rkey_file", CFGENTYPE_TEXT, "" );
     g_elm_net_relay = cfgmodule_register_new_element ( cmod, "net_relay", CFGENTYPE_TEXT, "" );
 
@@ -3151,10 +3155,14 @@ GPtrArray* unicard_config_get ( const char *section ) {
     unicard_config_add ( st, "NTP", ntp_txt[unicard_ntp_cfg ( recs )] );
     /* CLOUD (firmware 0.32): the card checks its cloud server every minute: OFF (no network or no CLOUDHOST),
      * WAIT (not checked yet), OK (it answered), FAIL. The emulation: with MZ800EMU_UNICARD_CLOUD set (a card with
-     * the cloud), OK when its folder exists, else OFF; MZ800EMU_UNICARD_CLOUD_STATE sets it (tests: WAIT, FAIL). */
+     * the cloud), OK when its folder exists, else OFF; MZ800EMU_UNICARD_CLOUD_STATE sets it (tests: WAIT, FAIL).
+     * Without the folder and with the cloud over the network (cloud_net) the state of the real server
+     * (unicard_cloud.c: WAIT until it answered, checked when STATUS is read). */
     if ( unicard_cloud_root ( ) ) {
         const char *cs = g_getenv ( "MZ800EMU_UNICARD_CLOUD_STATE" );
         unicard_config_add ( st, "CLOUD", ( cs && cs[0] ) ? cs : ( unicard_cloud_online ( ) ? "OK" : "OFF" ) );
+    } else if ( unicard_cloud_net ( ) ) {
+        unicard_config_add ( st, "CLOUD", unicard_cloudc_health ( ) );
     } else {
         unicard_config_add ( st, "CLOUD", "OFF" ); // firmware 0.37 klíč hlásí vždy
     };
@@ -3385,9 +3393,18 @@ void unicard_set_net_relay ( const char *relay ) {
 }
 
 
+int unicard_cloud_net ( void ) {
+    if ( unicard_cloud_root ( ) ) return 0; // složka cloudu má přednost (testy manažeru)
+    const char *env = g_getenv ( "MZ800EMU_UNICARD_CLOUD_NET" );
+    if ( env && env[0] ) return ( '0' != env[0] );
+    return g_elm_cloud_net ? ( 0 != cfgelement_get_bool_value ( g_elm_cloud_net ) ) : 1;
+}
+
+
 int unicard_cloud_online ( void ) {
     const char *r = unicard_cloud_root ( );
-    return r && g_file_test ( r, G_FILE_TEST_IS_DIR );
+    if ( r ) return g_file_test ( r, G_FILE_TEST_IS_DIR );
+    return unicard_cloud_net ( );
 }
 
 
