@@ -224,6 +224,14 @@ dokumentu [Resources overview](resources-overview.md).
 | `emu_memsearch_list` | ne | Stránka kandidátů s hodnotami, CPU adresou a nápovědou pro write breakpoint |
 | `emu_memsearch_eliminate` | ne | Ručně vyřadí vybrané kandidáty |
 | `emu_memsearch_close` | ne | Zavře sezení hledání |
+| `emu_pcg_sheet_png` | ne | MZ-1500: arch znaků PCG jako PNG (úseky s pravidlem bloku jako okno PCG Editor) a kódy pozic |
+| `emu_pcg_chars_read` | ne | MZ-1500: bajty znaků PCG ve třech rovinách, indexy bodů, kde je znak na obrazovce |
+| `emu_pcg_screen_map` | ne | MZ-1500: mapa obrazovky 40 x 25 (kód PCG, povolení, znak textu, atribut), volitelně obraz |
+| `emu_pcg_suggest_layout` | ne | MZ-1500: návrh pravidla bloku pro rozsah kódů podle obrazovky a hotové úseky archu |
+| `emu_pcg_chars_write` | **ANO** | MZ-1500: zápis znaků PCG do všech tří rovin jedním zásahem |
+| `emu_pcg_window_get` | ne | MZ-1500, jen s oknem emulátoru: stav okna PCG Editor (záložka, výběr, rozvržení, volby, režim, sprity, undo) |
+| `emu_pcg_window_set` | ne | MZ-1500, jen s oknem emulátoru: otevře, zavře nebo nastaví okno PCG Editor (všechno, nebo nic) |
+| `emu_pcg_window_action` | **ANO** | MZ-1500, jen s oknem emulátoru: akce okna PCG Editor (sprity, export do souboru, projekt, undo, úpravy výběru, sada znaků) |
 
 ## Sensitive operace
 
@@ -237,6 +245,8 @@ Mezi sensitive tools patří:
 - **Zápis do paměti / I/O / interrupts** - `emu_mem_write`,
   `emu_mem_write_force`, `emu_freeze_add`, `emu_io_read`, `emu_io_write`,
   `emu_irq_inject`, `emu_nmi_inject`
+- **PCG MZ-1500** - `emu_pcg_chars_write` (zápis znaků do rovin PCG),
+  `emu_pcg_window_action` (úpravy znaků ve stroji, zápis souborů)
 - **Snapshot operace** - `emu_snapshot_save` (přepíše soubor),
   `emu_snapshot_load` a `emu_snapshot_load_buffer` (přepíší stav emu)
 - **Záznam vstupů** - `emu_replay_record_start` (přepíše soubor),
@@ -4406,6 +4416,168 @@ emu_cmt_save(path="recording.tmz")
 
 Kompletní workflow (reálná páska vs cmthack, transport, bloky, úpravy)
 je v resource `emulator://docs/cmt_workflow`.
+
+## Nástroje PCG MZ-1500
+
+Jen MZ-1500; na MZ-800 a MZ-700 nástroje nic neprovedou a vrátí chybu `PCG
+tools are not available on this platform (MZ-1500 only)` ještě před kontrolou
+svých argumentů. Obecné kontroly každého příkazu mají ale přednost (například
+`expected_state_rev` u čtecího nástroje nebo odmítnutí zásahu v minulosti
+historie u `emu_pcg_chars_write`), viz `emulator://docs/pcg`. Nástroje dávají totéž co okno PCG
+Editor (stejný kód), okno k tomu nepotřebují (fungují i s `--headless`).
+Samotné okno ovládají nástroje `emu_pcg_window_get`, `emu_pcg_window_set`
+a `emu_pcg_window_action` (jen v emulátoru s oknem, viz konec oddílu).
+Datový model, tvar `sections`, recepty a všechna pole jsou v resource
+`emulator://docs/pcg`.
+
+Čtecí nástroje si stav zkopírují ve vlákně emulace (za běhu na hranici
+snímku, v pauze hned): roviny, VRAM a CG-ROM z jednoho okamžiku, paletu
+a port 0F0h před kopií a po ní. Každá odpověď nese `running`, `frame`,
+`port_f0`, `palette` (8 položek palety 0F1h) a `palette_stable`; když se
+paleta nebo port 0F0h během čtení změnily, `palette_stable` je false
+a odpověď má `warning`. Kódy znaků mají vedle čísla i `<klíč>_hex` se třemi
+číslicemi (`"code_hex": "0x04C"`).
+
+### `emu_pcg_sheet_png`
+
+Arch 1024 znaků jako PNG. Args: `sheet_width` (2 až 128, 32), `sections`
+(`"000:1x1"`; úseky s pravidlem bloku `1x1`, `2x2r`, `2x2c`,
+`c<W>,<H>,<sx>,<sy>` ve stejném tvaru jako INI okna a projekt `.mzpcg`),
+`view` (`color`, `blue`, `red`, `green`), `palette_mode` (`machine`,
+`identity`), `scale` (1 až 8, 2), `grid`, `transparent`, `first`, `last`
+(rozsah kódů, 0 a 1023), `want_codes`, `path` (PNG do souboru místo
+`data_b64`), `want_data`.
+
+Výstup: `format`, `width`, `height`, `byte_size`, `image_sha256` (SHA-256
+obrazu RGBA), `data_b64` nebo `path`, `sheet_width`, `sheet_rows`,
+`sections`, `rect` (obdélník pozic s kódy rozsahu), `first`, `last`,
+`chars`, volby a `code_rows` (kódy pozic po řádcích obdélníku, `---` =
+prázdné místo). Chyby: neplatné `sheet_width`, `sections`, rozsah, arch přes
+512 řádků, obrázek nad 8 388 608 bodů.
+
+### `emu_pcg_chars_read`
+
+Bajty a body vybraných znaků. Args: buď `codes` (1 až 1024 kódů bez
+opakování), nebo `first` a `last`; `filter` (`all`, `defined`, `used`);
+`want_bytes`, `want_pixels`, `want_cells`. Výstup: `count`,
+`defined_count`, `used_count`, `chars` (`code`, `defined`, `used`,
+`use_count`, `cells`, `blue`, `red`, `green` po 16 hex číslicích,
+`pixels` 8 řádků po 8 číslicích indexu bodu 0 až 7).
+
+### `emu_pcg_screen_map`
+
+Mapa obrazovky. Args: obdélník `col`, `row`, `cols`, `rows` (výchozí celá
+obrazovka 40 x 25), `format` (`text` = řádky `pcg_rows`, `text_rows`,
+`attr_rows`; `cells` = objekt na buňku); obraz: `image`, `layers` (`all`,
+`pcg`, `text`), `palette_mode`, `scale`, `transparent`, `path`, `want_data`.
+Výstup navíc `pcg_layer`, `priority`, `pcg_cells`, `distinct_codes`
+a s obrazem objekt `image`. Obraz se skládá stejným pravidlem jako v okně
+(bez rastrových efektů uprostřed snímku).
+
+### `emu_pcg_suggest_layout`
+
+Totéž co tlačítko návrhu pravidla v okně PCG Editor, pro rozsah `first` až
+`last`. Okno počítá návrh vždy nad jedním úsekem, proto se rozsah ořízne na
+úsek, do kterého padne `first`: `last` ve výstupu je skutečně použitý
+poslední kód a `range_clamped` je true, když se ořezávalo (další úsek se
+zpracuje voláním s `first` = `last` + 1). Args: `first`, `last`,
+`sheet_width`, `sections`. Výstup: `suggested`, `first`, `last`,
+`range_clamped`, `sheet_width` a `sections` (rovnou pro `emu_pcg_sheet_png`),
+s návrhem `gw`, `gh`, `step_x`, `step_y`, `samples_x`, `samples_y`, `pairs`,
+`code_min`, `code_max`, `rule`, `section`, `no_room`; bez návrhu `reason`.
+Chyba, když by hranice rozsahu daly víc než 16 úseků.
+
+### `emu_pcg_chars_write` (sensitive)
+
+Zápis znaků do všech tří rovin jedním zásahem (vše nebo nic). Args:
+`chars` (1 až 1024 položek s různými kódy, každá `code` a buď `pixels`, nebo
+`blue`, `red`, `green`), `refresh` (výchozí true: obraz se překreslí hned,
+i v pauze), `expected_state_rev`, `on_history_change`. Výstup: `written`,
+`bytes`, `items`, `refresh`, `codes`, `state_rev`. Při chybě kterékoli
+položky se nezapíše nic. Záznam vstupů zápis uloží jako jednu událost.
+
+### Okno PCG Editor: `emu_pcg_window_get`, `emu_pcg_window_set`, `emu_pcg_window_action`
+
+Tři nástroje ovládají běžící okno PCG Editor stejnou cestou jako uživatel:
+akce volá týž kód jako tlačítko nebo klávesa okna (stejné undo, příznaky
+neuložených změn, režimy Live a Project, zpráva ve stavovém řádku). Hodí se
+na sprity, projekt `.mzpcg` a režim Project, undo, export do souboru
+a rozvržení a výběr, které vidí uživatel. Jen MZ-1500 a jen v emulátoru
+s oknem: s `--headless` a `--mcp-pipe` vrátí všechny tři chybu `the PCG
+Editor window needs the emulator window; it is not available with
+--headless or --mcp-pipe` a nic nezmění.
+
+Společné vlastnosti:
+
+- **Všechno, nebo nic**: `set` i `action` nejdřív ověří všechny vstupy
+  (rozvržení, výběr proti archu nového rozvržení, sprite, soubor); při chybě
+  se okno nezmění.
+- **Zavřené okno**: `get` funguje (`open` false); `set` okno otevře jen
+  s `open` nebo `focus`; úspěšná akce zavřené okno otevře a vrátí `opened`
+  true.
+- **Otevřený dialog okna** (modál nebo souborový dialog): `set` a `action`
+  vrátí chybu se jménem dialogu, `get` ho ukáže v poli `dialog`. Modály ani
+  souborové dialogy okna nástroje neotevírají, chyba jde do odpovědi.
+- **Soubory**: cesta na disku emulátoru; existující cíl se přepíše jen
+  s `force: true`. Potvrzení okna (otevření projektu s neuloženými sprity nebo
+  znaky projektu, Back to Live s neuloženými znaky projektu) nahrazuje také
+  `force`.
+- **Historie**: v minulosti historie (`emu_step_back`) akce, která by zapsala
+  do stroje (úprava, undo, redo a načtení sady znaků v režimu Live,
+  `write_to_machine`), skončí chybou s radou `history_config` s
+  `truncate_here: true`. `expected_state_rev` ani `on_history_change`
+  nástroje nepřijímají.
+- Zápisy do stroje a breakpointy z těchto nástrojů mají původ MCP (nemění
+  `last_user_action`). Kódy znaků mají i `<klíč>_hex`.
+
+`emu_pcg_window_get` - bez argumentů. Výstup: `open`, `tab`, `chars_view`,
+`mode` (`live` / `project`), `project_name`, `project_path`,
+`project_has_screen`, `frozen`, `doc_dirty`, `planes_dirty`,
+`edit_blocked`, `dialog`, `canvas_busy`, `sheet_width`, `sections`,
+`sheet_rows`, `layout_error`, `selection` (`col`, `row`, `cols`, `rows`,
+`count`, `codes`, `first_code`), `cursor` (`col`, `row`, `code`),
+`screen_selection` (`col`, `row`, `cols`, `rows`, `cursor_cell`), volby
+(`zoom`, `screen_zoom`, `sprites_zoom`, `canvas_zoom`, `view`,
+`palette_mode`, `hl_used`, `hl_changed`, `screen_layers`, `screen_grid`,
+`screen_hl_pcg`, `canvas_grid`, `tool`, `color_a`, `color_b`,
+`invert_planes`), `sprites` (`index`, `name`, `w`, `h`), `active_sprite`,
+`undo`, `redo`.
+
+`emu_pcg_window_set` - všechny argumenty nepovinné, nezadané se nemění:
+`open`, `focus`, `tab` (`characters`, `screen`, `sprites`), `chars_view`
+(`sheet`, `canvas`), `sheet_width`, `sections`, výběr archu `select_code`
+nebo `sel_col`, `sel_row`, `sel_cols`, `sel_rows`, výběr mapy `scr_cell`
+nebo `scr_col`, `scr_row`, `scr_cols`, `scr_rows`, zvětšení `zoom`,
+`screen_zoom`, `sprites_zoom` (`fit`, `fit_width`, `1` až `8`),
+`canvas_zoom` (`fit`, `4` až `48`), `view`, `palette_mode`, `hl_used`,
+`hl_changed`, `screen_layers`, `screen_grid`, `screen_hl_pcg`,
+`canvas_grid`, `freeze` (jen v režimu Live), `tool` (`pencil`, `eraser`,
+`fill`, `rect`, `line`, `pick`), `color_a`, `color_b`, `invert_planes`,
+`active_sprite`. Výstup: stav jako `get`.
+
+### `emu_pcg_window_action` (sensitive)
+
+Argument `action` je povinný; před akcí jde nastavit výběr archu
+(`select_code`, `sel_*`) nebo mapy (`scr_cell`, `scr_*`). Akce a jejich
+argumenty:
+
+| `action` | Argumenty | Výstup navíc |
+|----------|-----------|--------------|
+| `grab_from_screen`, `sprite_from_selection` | výběr mapy / archu, `name` | `sprite` |
+| `sprite_rename`, `sprite_delete`, `sprite_duplicate` | `sprite` (aktivní), `name` (rename, povinné) | `sprite` / `deleted` |
+| `export` | `what` (`sheet`, `selection`, `sprite`), `format` (`png`, `asm_char`, `asm_plane`, `hex24`), `path`, `force`, `scale`, `grid`, `transparent`, `label`, `sprite`, `include_map` | `path`, `bytes`, `format`, u PNG `width`, `height` |
+| `project_save`, `project_open` | `path`, `force` | `path`, `bytes` / `sprites`, `sheet_ignored` |
+| `back_to_live` | `force` | - |
+| `write_to_machine` | `palette` (jen v režimu Project) | `written`, `palette_written`, `machine_written` |
+| `charset_load`, `charset_save` | `path`, `format` (`bin_planes`, `bin_chars`, `png`), `first`, `count` (save), `palette_mode`, `force` (save) | `chars`, `machine_written` / `bytes` |
+| `undo`, `redo` | - | `conflicts`, `machine_written` |
+| `flip_h`, `flip_v`, `rotate`, `shift`, `invert`, `clear`, `swap` | výběr archu, `direction` (shift), `planes` (invert) | `changed`, `machine_written` |
+| `suggest_section` | `section` | `suggested`, s návrhem pravidlo a úseky jako `emu_pcg_suggest_layout` |
+| `break_on_write` | `code` nebo `cell` | `bp_id`, `bp_created` |
+
+Každá úspěšná odpověď má `action`, `opened`, výstup akce a `state` (stav
+jako `get`). `machine_written` je true, jen když akce opravdu zapsala do
+stroje. Texty chyb, výchozí hodnoty a recepty jsou v `emulator://docs/pcg`.
 
 ## Související
 

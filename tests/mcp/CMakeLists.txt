@@ -77,6 +77,10 @@ mz_add_test(mcp_dispatch
         # media_run_mzf device a settings_set CMT/run_mzf_device: zápis kódu
         # zařízení (čistá část modulu, jen GLib)
         ${CMAKE_SOURCE_DIR}/src/emulator/mzarch/bootstrap_device.c
+        # pcg_window_*: převody voleb okna PCG Editor a pravidlo úseku (čisté moduly C99)
+        ${CMAKE_SOURCE_DIR}/src/emulator/mzarch/mz1500/gdg/mz1500_pcg_query.c
+        ${CMAKE_SOURCE_DIR}/src/emulator/mzarch/mz1500/gdg/mz1500_pcg_view.c
+        ${CMAKE_SOURCE_DIR}/src/emulator/mzarch/mz1500/gdg/mz1500_pcg_screen.c
     LABELS   "standalone;mcp"
 )
 
@@ -309,6 +313,23 @@ if(Python3_FOUND)
         SKIP_RETURN_CODE 77
     )
     message(STATUS "  tests/mcp: registered mcp_wrapper_numbase "
+                   "(Python ${Python3_VERSION})")
+
+    # Nástroje PCG MZ-1500 ve wrapperu: parametry, které dojdou emulátoru
+    # (výchozí hodnoty, čísla v soustavách), schéma bez neznámých argumentů.
+    # Falešný emulátor přes pipe, bez skutečného emulátoru.
+    add_test(
+        NAME    mcp_wrapper_pcg
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_wrapper_pcg.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_wrapper_pcg PROPERTIES
+        LABELS  "mcp;wrapper"
+        TIMEOUT 60
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_wrapper_pcg "
                    "(Python ${Python3_VERSION})")
 
     # -----------------------------------------------------------
@@ -1620,6 +1641,47 @@ if(Python3_FOUND)
                    "(Python ${Python3_VERSION})")
 
     # -----------------------------------------------------------
+    # MZ-1500: breakpointy okna PCG Editor na skutečných zápisech (pipe)
+    # -----------------------------------------------------------
+    # Breakpoint znaku (rozsah, zóna PCG) a buňky (maska 0F7FFh, zóna VRAM_FB)
+    # se stejnými parametry jako okno; zápisy procesoru s rovinou a s VRAM
+    # v okně, zápis debuggeru do roviny breakpoint nespustí.
+    add_test(
+        NAME    mcp_mz1500_pcg_bp
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_mz1500_pcg_bp.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_mz1500_pcg_bp PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 120
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_mz1500_pcg_bp "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # MZ-1500: dávkový zápis rovin PCG přes záznam replay (pipe)
+    # -----------------------------------------------------------
+    # Tři zápisy region_write do rovin znaku nahrazené v kopii záznamu jednou
+    # událostí regions_write_multi (zápis okna PCG Editor): --replay-verify
+    # projde s překreslením i bez něj, přehrání zapíše vzor do tří rovin,
+    # změněný bajt dávky se pozná jako rozdíl v otisku stavu.
+    add_test(
+        NAME    mcp_mz1500_pcg_write_multi
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_mz1500_pcg_write_multi.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_mz1500_pcg_write_multi PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 120
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_mz1500_pcg_write_multi "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
     # MZ-1500: PA4 obvodu Z80 PIO = OUT0 čítače 0 bez inverze (pipe)
     # -----------------------------------------------------------
     # Podle schématu MZ-1500, chování BASICu (MUSIC) a měření na stroji
@@ -1659,6 +1721,48 @@ if(Python3_FOUND)
         SKIP_RETURN_CODE 77
     )
     message(STATUS "  tests/mcp: registered mcp_mz1500_pcg_colors "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # MZ-1500: nástroje MCP pro PCG (znaky, mapa obrazovky) (pipe)
+    # -----------------------------------------------------------
+    # Test zapíše do VRAM a rovin PCG sadu buněk testu skládání barvy
+    # bodu a ověří odpovědi nástrojů pcg_* proti hodnotám spočítaným
+    # z téže definice.
+    add_test(
+        NAME    mcp_mz1500_pcg_tools
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_mz1500_pcg_tools.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_mz1500_pcg_tools PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 180
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_mz1500_pcg_tools "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # MZ-1500: ovládání okna PCG Editor přes MCP (pipe)
+    # -----------------------------------------------------------
+    # Bez okna emulátoru vrátí příkazy pcg_window_* chybu; s testovací
+    # výjimkou MZ800EMU_TEST_PCG_WINDOW_NO_GUI=1 (tělo okna bez kreslení)
+    # test projde celý řetězec dispatch -> vlákno UI -> lepidlo -> tělo
+    # okna: rozvržení, výběr, úpravy s undo, sprity, export, sada znaků,
+    # projekt, breakpoint, historie a běh emulace.
+    add_test(
+        NAME    mcp_mz1500_pcg_window
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_mz1500_pcg_window.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_mz1500_pcg_window PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 180
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_mz1500_pcg_window "
                    "(Python ${Python3_VERSION})")
 
     # -----------------------------------------------------------
@@ -1720,6 +1824,45 @@ if(Python3_FOUND)
         SKIP_RETURN_CODE 77
     )
     message(STATUS "  tests/mcp: registered mcp_im2_vector "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # MZ-800: input_send_joystick i na portu bez zařízení (pipe)
+    # -----------------------------------------------------------
+    # Výchozí INI má joy1_type = joy2_type = NONE; stisk z MCP musí program
+    # na portu 0F0h i 0F1h přečíst a po uvolnění zase klid 0FFh.
+    add_test(
+        NAME    mcp_joy_none
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_joy_mcp_none.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_joy_none PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 120
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_joy_none "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # MZ-800: bity 6 a 7 portů joysticku = poslední bajt na sběrnici (pipe)
+    # -----------------------------------------------------------
+    # Měřicí program tests/data/joy_bus/joy_bus.mzf dal na skutečném MZ-800
+    # bez joysticku (2026-12-01): IN A,(n) FFh, IN r,(C) 7Fh, INI/IND/INIR
+    # BFh; volný port 0A0h A0h, 68h, A2h.
+    add_test(
+        NAME    mcp_joy_bus
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_joy_bus.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_joy_bus PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 120
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_joy_bus "
                    "(Python ${Python3_VERSION})")
 
     # -----------------------------------------------------------
@@ -3057,6 +3200,27 @@ if(Python3_FOUND)
         SKIP_RETURN_CODE 77
     )
     message(STATUS "  tests/mcp: registered mcp_gui_close_during_init "
+                   "(Python ${Python3_VERSION}, needs MZ_GUI_TESTS=1)")
+
+    # -----------------------------------------------------------
+    # GUI: ovládání okna PCG Editor přes MCP (mz1500emu s oknem, MCP TCP)
+    # -----------------------------------------------------------
+    # Otevře okno emulátoru, proto běží jen s MZ_GUI_TESTS=1 (jinak 77 =
+    # SKIP). Okno PCG Editor otevře a zavře příkazem pcg_window_set,
+    # vytvoří sprite z obrazovky, hlavní okno zavře zprávou WM_CLOSE.
+    add_test(
+        NAME    mcp_gui_pcg_window
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_gui_pcg_window.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_gui_pcg_window PROPERTIES
+        LABELS  "e2e;mcp;tcp;gui"
+        TIMEOUT 180
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_gui_pcg_window "
                    "(Python ${Python3_VERSION}, needs MZ_GUI_TESTS=1)")
 else()
     message(STATUS "  tests/mcp: mcp_pipe_e2e SKIPPED "
