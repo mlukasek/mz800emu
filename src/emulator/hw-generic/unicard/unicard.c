@@ -1045,6 +1045,36 @@ void unicard_qd_reload ( void ) {
 }
 
 
+/**
+ * @brief Přepne Quick Disk ze zavaděče Unicard na MZ-1F11 s obrazem z nastavení.
+ *
+ * Bez Unicardu nemá zavaděč odkud být: mechanika připojená typu UNICARD
+ * se přepne na MZ-1F11 (qdisk_deactivate_unicard_boot_loader()) a vloží
+ * obraz z nastavení (`mz1f11_std_filepath` přes qdisk_open(); prázdná
+ * cesta = prázdná mechanika), stejně jako start s MZ-1F11 bez Unicardu.
+ * Jiná mechanika (MZ-1F11, virtuální, odpojená) se nemění. Volá se při
+ * odpojení Unicardu a ze startu, když Unicard připojený není.
+ */
+static void unicard_qdisk_leave_boot_loader ( void ) {
+    int qd_was_loader = QDISK_TEST_CONNECTED && QDISK_TEST_TYPE_UNICARD;
+    qdisk_deactivate_unicard_boot_loader ( );
+    if ( qd_was_loader ) qdisk_open ( );
+}
+
+
+/**
+ * @brief Připojí nebo odpojí Unicard (menu, start podle INI).
+ *
+ * Připojení: při chybějícím SD rootu ho vytvoří, jinak (je-li zapnutá)
+ * zkontroluje běhové soubory na SD a při nesouladu jen nastaví
+ * g_unicard_runtime_mismatch_pending (dialog v UI) a nepřipojí; po
+ * připojení přepne Quick Disk na zavaděč Unicard. Odpojení: zavře soubory
+ * manažeru a Quick Disk na zavaděči Unicard přepne na MZ-1F11 s obrazem
+ * z nastavení (`mz1f11_std_filepath`, prázdná cesta = prázdná mechanika).
+ *
+ * @param conn Požadovaný stav; stejný jako dosavadní = nic.
+ * @post Jednorázový obchvat kontroly běhových souborů je zrušený.
+ */
 void unicard_set_connected ( en_UNICARD_CONNECTION conn ) {
 
     if ( g_unicard.connected == conn ) return;
@@ -1108,7 +1138,7 @@ void unicard_set_connected ( en_UNICARD_CONNECTION conn ) {
     } else {
         unimgr_exit ( ); // pozavirat otevrene deskriptory
         g_unicard.connected = UNICARD_CONNECTION_DISCONNECTED;
-        qdisk_deactivate_unicard_boot_loader ( );
+        unicard_qdisk_leave_boot_loader ( );
         printf ( "INFO: The Unicard device is disconnected\n" );
     };
     /* Bypass flag je one-shot - po jakémkoli set_connected resetujeme. */
@@ -1116,6 +1146,16 @@ void unicard_set_connected ( en_UNICARD_CONNECTION conn ) {
 }
 
 
+/**
+ * @brief Inicializace Unicardu při startu: nastavení z INI, připojení.
+ *
+ * Zaregistruje sekci `[UNICARD]`, načte ji a připojí Unicard podle INI
+ * (unicard_set_connected()). Když Unicard připojený není, Quick Disk na
+ * zavaděči Unicard přepne na MZ-1F11 s obrazem z nastavení
+ * (unicard_qdisk_leave_boot_loader()).
+ *
+ * @pre g_cfgmain existuje; Quick Disk je inicializovaný (qdisk_init()).
+ */
 void unicard_init ( void ) {
 
     g_unicard.connected = UNICARD_CONNECTION_DISCONNECTED;
@@ -1177,8 +1217,12 @@ void unicard_init ( void ) {
 
     /* Který FDC řadič Unicard API spravuje (0=none, 1=FDC0, 2=FDC1).
      * Default FDC0 = zpětně kompatibilní (Unicard dosud spravoval primární
-     * FDC). Pole je int, UNSIGNED handler zapisuje 4 B (hodnoty 0..2). */
-    g_elm_managed_fdc = cfgmodule_register_new_element ( cmod, "managed_fdc", CFGENTYPE_UNSIGNED, UNICARD_MANAGED_FDC_FDC0 );
+     * FDC). Pole je int, UNSIGNED handler zapisuje 4 B (hodnoty 0..2).
+     * UNSIGNED chce za výchozí hodnotou i meze (min, max): bez nich knihovna
+     * četla nepředané argumenty, meze vyšly nesmyslné (0xffffffff až 0)
+     * a hodnota ze souboru se nikdy nepoužila. */
+    g_elm_managed_fdc = cfgmodule_register_new_element ( cmod, "managed_fdc", CFGENTYPE_UNSIGNED, UNICARD_MANAGED_FDC_FDC0,
+                                                         UNICARD_MANAGED_FDC_NONE, UNICARD_MANAGED_FDC_FDC1 );
     cfgelement_set_handlers ( g_elm_managed_fdc, (void*) &g_unicard.managed_fdc, (void*) &g_unicard.managed_fdc );
 
     /* Verze firmware uc3: v0.26 (default) nebo v0.37 (firmware mk3b s UC API
@@ -1215,7 +1259,7 @@ void unicard_init ( void ) {
     en_UNICARD_CONNECTION conn = cfgelement_get_bool_value ( g_elm_connected );
     unicard_set_connected ( conn );
 
-    if ( !UNICARD_TEST_IS_CONNECTED ) qdisk_deactivate_unicard_boot_loader ( );
+    if ( !UNICARD_TEST_IS_CONNECTED ) unicard_qdisk_leave_boot_loader ( );
 }
 
 
@@ -2070,6 +2114,10 @@ FRESULT unicard_file_open ( st_UNICARD_FILE *file, char *filepath, uint8_t fa_mo
     if ( !( fa_mode & ( FA_READ | FA_WRITE ) ) ) {
         fa_mode |= FA_READ;
     };
+    if ( fa_mode & ( FA_WRITE | FA_CREATE_NEW | FA_CREATE_ALWAYS | FA_OPEN_ALWAYS ) ) {
+        /* otevření pro zápis nebo vytvoření mění SD kartu (řez unicard_sd) */
+        replay_hist_note_cut ( "unicard_sd" );
+    };
 
     /* R/O gate: blokovat všechny módy, které by mohly modifikovat FS
      * (write nebo create včetně FA_OPEN_ALWAYS - ten vytvoří soubor
@@ -2227,6 +2275,9 @@ FRESULT unicard_file_read ( st_UNICARD_FILE *file, uint8_t *buff, uint32_t buff_
 
 
 FRESULT unicard_file_write ( st_UNICARD_FILE *file, const uint8_t *buff, uint32_t buff_size, uint32_t *write_len ) {
+    /* Zápis na SD kartu (adresář hostitele) se krokem zpět nevrátí: osa
+     * historie končí (replay.h, řez unicard_sd). */
+    replay_hist_note_cut ( "unicard_sd" );
     if ( !file || !buff || !write_len ) return FR_INVALID_PARAMETER;
     *write_len = 0;
     if ( file->fh == NULL ) return FR_INVALID_PARAMETER;
@@ -2263,6 +2314,9 @@ FRESULT unicard_file_sync ( st_UNICARD_FILE *file ) {
 #endif
 
 FRESULT unicard_file_truncate ( st_UNICARD_FILE *file ) {
+    /* Zápis na SD kartu (adresář hostitele) se krokem zpět nevrátí: osa
+     * historie končí (replay.h, řez unicard_sd). */
+    replay_hist_note_cut ( "unicard_sd" );
     if ( !file || file->fh == NULL ) return FR_INVALID_PARAMETER;
     if ( unicard_test_readonly ( ) ) {
         unicard_warn_readonly_blocked ( );
@@ -2535,9 +2589,10 @@ FRESULT unicard_get_volume_info ( uint32_t *total_sect, uint32_t *free_sect ) {
 
 #ifdef _WIN32
     ULARGE_INTEGER free_avail, total_bytes, total_free;
-    char *sd_root_locale = baseui_tools_file_name_locale_from_utf8 ( sd_root );
-    BOOL ok = GetDiskFreeSpaceExA ( sd_root_locale, &free_avail, &total_bytes, &total_free );
-    g_free ( sd_root_locale );
+    /* Cesta v UTF-8 -> UTF-16 pro funkci W (funkce A bere kódovou stránku ANSI). */
+    gunichar2 *sd_root_w = g_utf8_to_utf16 ( sd_root, -1, NULL, NULL, NULL );
+    BOOL ok = sd_root_w ? GetDiskFreeSpaceExW ( (LPCWSTR) sd_root_w, &free_avail, &total_bytes, &total_free ) : FALSE;
+    g_free ( sd_root_w );
     if ( !ok ) return FR_DISK_ERR;
 
     /* 512B "sektory"; ořezat nad 4 GB pokud volume přesahuje uint32_t. */
@@ -2559,6 +2614,9 @@ FRESULT unicard_get_volume_info ( uint32_t *total_sect, uint32_t *free_sect ) {
 
 
 FRESULT unicard_mkdir ( const char *path ) {
+    /* Zápis na SD kartu (adresář hostitele) se krokem zpět nevrátí: osa
+     * historie končí (replay.h, řez unicard_sd). */
+    replay_hist_note_cut ( "unicard_sd" );
     if ( !path ) return FR_INVALID_PARAMETER;
     if ( unicard_test_readonly ( ) ) {
         unicard_warn_readonly_blocked ( );
@@ -2582,6 +2640,9 @@ FRESULT unicard_mkdir ( const char *path ) {
 
 
 FRESULT unicard_unlink ( const char *path ) {
+    /* Zápis na SD kartu (adresář hostitele) se krokem zpět nevrátí: osa
+     * historie končí (replay.h, řez unicard_sd). */
+    replay_hist_note_cut ( "unicard_sd" );
     if ( !path ) return FR_INVALID_PARAMETER;
     if ( unicard_test_readonly ( ) ) {
         unicard_warn_readonly_blocked ( );
@@ -2606,6 +2667,9 @@ FRESULT unicard_unlink ( const char *path ) {
 
 
 FRESULT unicard_rename ( const char *old_path, const char *new_path ) {
+    /* Zápis na SD kartu (adresář hostitele) se krokem zpět nevrátí: osa
+     * historie končí (replay.h, řez unicard_sd). */
+    replay_hist_note_cut ( "unicard_sd" );
     if ( !old_path || !new_path ) return FR_INVALID_PARAMETER;
     if ( unicard_test_readonly ( ) ) {
         unicard_warn_readonly_blocked ( );
@@ -2643,6 +2707,9 @@ FRESULT unicard_rename ( const char *old_path, const char *new_path ) {
 #endif
 
 FRESULT unicard_utime ( const char *path, const uint8_t fat_dt[6] ) {
+    /* Zápis na SD kartu (adresář hostitele) se krokem zpět nevrátí: osa
+     * historie končí (replay.h, řez unicard_sd). */
+    replay_hist_note_cut ( "unicard_sd" );
     if ( !path || !fat_dt ) return FR_INVALID_PARAMETER;
     if ( unicard_test_readonly ( ) ) {
         unicard_warn_readonly_blocked ( );
@@ -2717,6 +2784,9 @@ FRESULT unicard_utime ( const char *path, const uint8_t fat_dt[6] ) {
 
 
 FRESULT unicard_chmod ( const char *path, uint8_t attr, uint8_t mask ) {
+    /* Zápis na SD kartu (adresář hostitele) se krokem zpět nevrátí: osa
+     * historie končí (replay.h, řez unicard_sd). */
+    replay_hist_note_cut ( "unicard_sd" );
     /* No-op (viz dokumentace v hlavičce). Validuje že cesta existuje
      * a vrací FR_OK. attr/mask se nepoužívají - hostitelský FS neumí
      * uchovat FAT atributy. */

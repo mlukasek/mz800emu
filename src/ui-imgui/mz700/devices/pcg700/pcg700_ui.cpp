@@ -21,6 +21,7 @@
 #include <stddef.h>
 
 #include "libs/imgui/imgui.h"
+#include "ui-imgui/uikit/ui_widgets.h" /* ui_tooltip_showf(): bubliny se zalamováním */
 
 // Lokalizace
 #include "i18n.h"
@@ -112,7 +113,7 @@ static void pcg700_ui_draw_set(const uint8_t *ram, unsigned set, float scale)
         int row = (int) ((m.y - origin.y) / cell);
         if (col >= 0 && col < 16 && row >= 0 && row < 8) {
             unsigned code = 0x80u + (unsigned) (row * 16 + col);
-            ImGui::SetTooltip(_("Code %02Xh, set %u, PCG RAM %03Xh"), code, set + 1,
+            ui_tooltip_showf(_("Code %02Xh, set %u, PCG RAM %03Xh"), code, set + 1,
                               set * 0x400u + (code - 0x80u) * 8u);
         }
     }
@@ -124,7 +125,8 @@ static void pcg700_ui_windows(void)
 {
     if (!s_show_window) return;
     ImGui::SetNextWindowSize(ImVec2(0, 0), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin(_L("PCG-700 Characters###pcg700_chars"), &s_show_window, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (ImGui::Begin(_L("PCG-700 Characters###pcg700_chars"), &s_show_window,
+                     ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
         int slot = pcg700_devbus_slot();
         if (slot < 0 || !devbus_is_connected(slot)) {
             ImGui::TextUnformatted(_("The PCG-700 is not connected."));

@@ -33,6 +33,37 @@ echo $?            # 0 pass, 1 fail, 2 timeout, 3 error
    `exit_code`, `message`, `trigger`, `time`, `cpu`, `hashes`,
    `artifacts`. `out/screen.png` is the final screen.
 
+## Media from the command line
+
+Floppy disks (`--fdd N=file`), a tape (`--cmt file`) and a Quick Disk
+(`--qd file|dir`) can be inserted at start, also with `--mcp-pipe`.
+A Quick Disk recipe:
+
+```
+mz1500emu --headless --speed max --qd game.qdf --qd-readonly \
+          --run-mzf program.mzf --run-mzf-device qd \
+          --exit-after-frames 500 --automation-dir out
+```
+
+- `--qd` takes an `.mzq` or `.qdf` image (format by the header) or a
+  directory with MZF files (virtual Quick Disk). It replaces the medium
+  from the INI and takes the drive from the Unicard boot loader for this
+  run; check the result with `emulator://periph/qd` (`type` `image` or
+  `virtual`, `image_basename`, `readonly`, `fs_readonly`) or
+  `emu_media_state` (slot `qd`).
+- A `.qdf` image is always write-protected (`fs_readonly: true`);
+  `--qd-readonly` protects any medium for this run only (`user_readonly:
+  true`), the INI keeps its value.
+- The path is saved to the INI at exit like a medium inserted from the
+  menu; add `--no-save-ini` when the run must not change the INI.
+- Errors: a missing file or directory or `--qd` given twice = exit code 1
+  before start (3 with an unattended-run option); an image that cannot be
+  opened (a QDF without a block, a QDF over 331 848 bytes) = exit code 3
+  in `--headless`, in an MCP session the emulation stays paused.
+- To boot from the disk instead of `--run-mzf`, reset and press the key
+  the IPL menu offers (on the MZ-1500 `Q`), e.g. `emu_input_send_keys`
+  in an MCP session.
+
 ## Things to know
 
 - First condition met wins; on the same frame `--exit-after-frames`
@@ -45,6 +76,17 @@ echo $?            # 0 pass, 1 fail, 2 timeout, 3 error
   1 as before).
 - `result.json` is written also on timeout and errors. After an option
   error it has no `time` / `cpu` / `hashes`.
+- An internal error of the emulator (failed assert, abort, crash) never
+  waits on a dialog in `--headless` / `--mcp-pipe`: stderr gets one line
+  `MZFATAL kind=<assert|abort|crash> program=... pid=...` (assert adds
+  `file= line= expr=`, crash adds `code= addr=`) and the process ends with
+  code 70 (assert), 71 (abort) or 72 (crash) without `result.json`. The
+  codes overlap the program range 64-255: the `MZFATAL` line and the
+  missing `result.json` tell them apart. `MZ800EMU_FATAL_LOG=<file>`
+  appends the lines to a file too. Message windows of the emulator are
+  not shown in this mode; their text goes to stderr as
+  `MZFATAL kind=message ... level=<error|warning|info> text=...` and the
+  run continues.
 - `hashes` (SHA-256 of RAM, MemExt, VRAM, PCG, screen and `cpu` =
   registers with the hidden Z80 state) are deterministic: two runs with
   the same options and the same files give the same values, so a script

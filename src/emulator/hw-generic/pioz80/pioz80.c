@@ -59,6 +59,61 @@ st_PIOZ80 g_pioz80;
 uint8_t g_pioz80_port_a_last_ctrl_byte = 0x00;
 uint8_t g_pioz80_port_b_last_ctrl_byte = 0x00;
 
+/* Ladicí zrcadlo stavu automatu řídicího portu před zpracováním posledního
+ * zapsaného bajtu (viz pioz80.h). Zapisuje se spolu s last_ctrl_byte. */
+uint8_t g_pioz80_port_a_last_ctrl_expect = PIOZ80_CWSTATE_EXPECT_COMMAND;
+uint8_t g_pioz80_port_b_last_ctrl_expect = PIOZ80_CWSTATE_EXPECT_COMMAND;
+
+
+void pioz80_ctrl_decode ( uint8_t byte, en_PIOZ80_EXPECT expect_before, st_PIOZ80_CTRL_DECODE *out ) {
+    memset ( out, 0x00, sizeof ( *out ) );
+
+    if ( expect_before == PIOZ80_CWSTATE_EXPECT_INTMCW ) {
+        out->kind = PIOZ80_CTRL_KIND_INT_MASK;
+        out->value = byte;
+        return;
+    };
+
+    if ( expect_before == PIOZ80_CWSTATE_EXPECT_IOMCW ) {
+        out->kind = PIOZ80_CTRL_KIND_IO_SELECT;
+        out->value = byte;
+        return;
+    };
+
+    /* stav COMMAND: stejné pořadí testů jako v pioz80_port_wr_ctrl() */
+    if ( PIOZ80_CTRL_IVW == ( byte & PIOZ80_CTRL_IVW_MASK ) ) {
+        out->kind = PIOZ80_CTRL_KIND_IVW;
+        out->vector = byte & 0xfe;
+        return;
+    };
+
+    switch ( byte & PIOZ80_CTRL_MASK ) {
+
+        case PIOZ80_CTRL_MCW:
+            out->kind = PIOZ80_CTRL_KIND_MCW;
+            out->mode = ( byte >> 6 ) & 0x03;
+            break;
+
+        case PIOZ80_CTRL_ICW:
+            out->kind = PIOZ80_CTRL_KIND_ICW;
+            out->icena = ( byte & ( PIOZ80_ICENA_BIT << 4 ) ) ? 1 : 0;
+            out->icfnc = ( byte & ( PIOZ80_ICFNC_BIT << 4 ) ) ? 1 : 0;
+            out->iclvl = ( byte & ( PIOZ80_ICLVL_BIT << 4 ) ) ? 1 : 0;
+            out->mask_follows = ( byte & ( PIOZ80_ICMSK_BIT << 4 ) ) ? 1 : 0;
+            break;
+
+        case PIOZ80_CTRL_IDW:
+            out->kind = PIOZ80_CTRL_KIND_IDW;
+            out->icena = ( byte >> 7 ) & 0x01;
+            break;
+
+        default:
+            out->kind = PIOZ80_CTRL_KIND_INVALID;
+            out->cmd = byte & PIOZ80_CTRL_MASK;
+            break;
+    };
+}
+
 
 #ifdef MZ800EMU_CFG_DEBUGGER_ENABLED
 
@@ -283,7 +338,11 @@ static inline const char* pioz80_dbg_get_port_event_name ( en_PIOZ80_PORT_EVENT 
             break;
 
         case PIOZ80_PORT_EVENT_PA5_VBLN:
+#if PIOZ80_PA5_IS_CTC2_OUT
+            retval = "PA5_CTC2";
+#else
             retval = "PA5_VBLN";
+#endif
             break;
 
         case PIOZ80_PORT_EVENT_PA01_PRINTER:
@@ -347,6 +406,8 @@ static inline const char* pioz80_dbg_get_port_event_name ( en_PIOZ80_PORT_EVENT 
 void pioz80_init ( void ) {
     g_pioz80_port_a_last_ctrl_byte = 0x00;
     g_pioz80_port_b_last_ctrl_byte = 0x00;
+    g_pioz80_port_a_last_ctrl_expect = PIOZ80_CWSTATE_EXPECT_COMMAND;
+    g_pioz80_port_b_last_ctrl_expect = PIOZ80_CWSTATE_EXPECT_COMMAND;
     DBGPRINTF ( DBGINF, "\n" );
     memset ( &g_pioz80, 0x00, sizeof ( g_pioz80 ) );
     g_pioz80.port[0].port_id = PIOZ80_PORT_A;
@@ -568,7 +629,13 @@ static inline void pioz80_port_interrupt_deactivate ( st_PIOZ80_PORT *port ) {
  * PA = 0x03
  *  PA0 - vstupni hodnota z nezapojeneho LPT
  *  PA1 - vstupni hodnota z nezapojeneho LPT
- * 
+ *  PA4 - OUT0 čítače 0 obvodu 8253 podle PIOZ80_PA4_FROM_CTC0_OUT (MZ-800
+ *        invertovaný, MZ-1500 bez inverze). Po resetu je OUT0 = 0
+ *        (ctc8253_init), PA4 je tedy na MZ-800 1 a na MZ-1500 0.
+ *  PA5 - PIOZ80_PA5_LEVEL(): MZ-800 VBLN (SIGNAL_GDG_VBLNK), MZ-1500 OUT2
+ *        čítače 2 (změřeno na stroji 2026-11-30). Po resetu je OUT2 = 0
+ *        (ctc8253_init), PA5 je tedy na MZ-1500 0.
+ *
  * PB = 0xff - zpusobeno pripojenim na vstupy do invertoru
  * 
  * TODO: proverit - PA6 a PA7 mi podle mereni obcas vykazovaly hazadrni stav "1"
@@ -581,8 +648,10 @@ static inline uint8_t pioz80_port_get_raw_input ( st_PIOZ80_PORT *port ) {
     const uint8_t g_pioz80_port_input[] = { 0x03, 0xff };
     uint8_t retval = g_pioz80_port_input[port->port_id];
     if ( port->port_id == PIOZ80_PORT_A ) {
-        retval |= ( CTC8253_OUT ( 0 ) == 1 ) ? 0 : 1 << 4; /* invertovany CTC0 */
-        retval |= SIGNAL_GDG_VBLNK ? 1 << 5 : 0x00;
+        /* PA4 z OUT0 čítače 0: MZ-800 invertovaný, MZ-1500 bez inverze */
+        retval |= ( uint8_t ) ( PIOZ80_PA4_FROM_CTC0_OUT ( CTC8253_OUT ( 0 ) ) << 4 );
+        /* PA5: MZ-800 VBLN, MZ-1500 OUT2 čítače 2 */
+        retval |= ( uint8_t ) ( PIOZ80_PA5_LEVEL ( ) << 5 );
         /* Centronics: připojená virtuální tiskárna řídí signál BUSY (PA0)
          * podle úrovně STROBE (PA7, výstupní bit v data_output). Reálné
          * chování pozorované v ovladači MRS: po assertu STROBE (PA7=1) host
@@ -1153,16 +1222,20 @@ void pioz80_write_byte ( en_PIOZ80_ADDR addr, uint8_t value ) {
         }
 #endif
     } else {
+        /* stav automatu před zpracováním bajtu: s ním jde bajt později vyložit (pioz80_ctrl_decode()) */
+        const uint8_t expect_before = (uint8_t) port->ctrl_expect;
         pioz80_port_wr_ctrl ( port, value );
         /* Debug/UI mirror: zachyt jakykoliv byte zapsany na control port
          * (= MCW, ICW, INT vector, IOW mask post-MCW3, IM mask post-ICW).
          * HW samotne neuklada, sequencer state je v port->ctrl_expect a
          * port->mode. Cache reflektuje posledni byte tak, jak ho CPU
-         * zapsal, bez interpretace. */
+         * zapsal, bez interpretace; vedle něj stav automatu před zápisem. */
         if ( port_id == PIOZ80_PORT_A ) {
             g_pioz80_port_a_last_ctrl_byte = value;
+            g_pioz80_port_a_last_ctrl_expect = expect_before;
         } else {
             g_pioz80_port_b_last_ctrl_byte = value;
+            g_pioz80_port_b_last_ctrl_expect = expect_before;
         };
 #ifdef MZ800EMU_CFG_DEBUGGER_ENABLED
         if ( hwlog_active ) {
@@ -1205,11 +1278,23 @@ static unsigned dbg_interrupt_ack_ticks = 0;
 
 
 /**
- * Callback volany pro potvrzeni IM 2 interruptu
- * 
- * @param cpu
- * @param user_data
- * @return uint8_t interrupt_vector LSB
+ * @brief Callback jádra Z80 pro potvrzení přerušení (INTACK) v IM 2.
+ *
+ * Z80 PIO položí na sběrnici vektor jen tehdy, když má samo čekající
+ * přerušení (port A má přednost před B); pak port označí jako přijatý.
+ * Jinak (přerušení z CTC2, /EXINT, FDC) zůstane od sběrnice odpojené a CPU
+ * přečte ducha sběrnice (g_mzarch_main.regDBUS_latch). Na MZ-800 je to
+ * poslední bajt, který šel po datové sběrnici: čtení i zápis paměti, OUT,
+ * IN; při přijetí z HALT bajt za instrukcí HALT (změřeno 2026-11-26,
+ * emu-experiments im2-vector/hwtest/VYSLEDKY1.md). Na MZ-1500 drží latch
+ * jen poslední bajt přečtený z paměti (neměřeno). Jádro pak vezme záznam
+ * tabulky (I << 8) | vektor bez maskování bitu 0.
+ *
+ * @param cpu       Instance CPU (využita jen v ladicím výpisu).
+ * @param user_data Nepoužito.
+ * @return Vektor z PIO, nebo duch sběrnice, když PIO přerušení nežádá.
+ * @pre Volá se z emulátorového vlákna při přijetí INT v IM 2.
+ * @post Při vlastním přerušení PIO je port ve stavu RECEIVED.
  */
 uint8_t pioz80_interrupt_ack_im2_cb ( z80_t *cpu, void *user_data ) {
 #if !DBGLEVEL && !defined(MZ800EMU_CFG_DEBUGGER_ENABLED)
@@ -1243,8 +1328,9 @@ uint8_t pioz80_interrupt_ack_im2_cb ( z80_t *cpu, void *user_data ) {
 
     /* Pozn.: dříve zde byl trace-suite intlog hook (IRQ_ACK_IM2 + PIO_STATE
      * IM2_JUMP). Přesunut do mzarch.c:mzarch_main_process_interrupt() kvůli
-     * early return na ř. 874 - pokud IRQ nepatří PIOZ80 (např. CTC2 v mzdos),
-     * tato funkce vrací 0 ještě před hookem a žádný IRQ_ACK_IM2 event se
+     * early return na začátku funkce - pokud IRQ nepatří PIOZ80 (např. CTC2
+     * v mzdos), tato funkce vrací ducha sběrnice (regDBUS_latch) ještě před
+     * hookem a žádný IRQ_ACK_IM2 event se
      * nevyemituje, ačkoliv CPU dispatch v IM 2 reálně proběhl. Centrální hook
      * v mzarch.c pokrývá všechny IRQ zdroje. */
 

@@ -22,6 +22,72 @@ se odstraní a emulátor to ohlásí. Hned po otevření podnabídky může klik
 skončit zprávou "Still checking whether the file exists. Try again in a
 moment", než emulátor na pozadí zjistí, zda soubory existují.
 
+## Obrazy QDF (jen pro čtení)
+
+Režim IMAGE přijme vedle obrazu .MZQ také obraz ve formátu QDF (soubor
+.qdf: hlavička `-QD format-` a za ní záznam disku tak, jak ho přečetla
+mechanika, s mezerami mezi bloky). Dialog Mount Image... nabízí obě
+přípony; formát se pozná podle hlavičky, ne podle přípony. Obraz QDF
+emulátor při vložení převede v paměti na obraz MZQ a vloží ho vždy
+**chráněný proti zápisu**: menu ukáže u Write Protected oranžové
+`[FS R/O]` a program, který na disk zapisuje, dostane chybu ochrany
+proti zápisu. Do souboru .qdf emulátor nikdy nezapisuje. Kontrolní součty
+bloků (CRC-16) se při vložení ověřují; blok s chybným součtem se načte
+také a emulátor o něm vypíše varování na standardní chybový výstup. Kdo
+chce na disk zapisovat, potřebuje obraz .MZQ.
+
+Soubor QDF větší než 331 848 bajtů (čtyřnásobek délky emulovaného disku
+a hlavička) se nevloží, stejně jako obraz QDF bez jediného bloku. Nový
+obraz, který vznikne zadáním nového jména v dialogu Mount Image..., je
+vždy obraz .MZQ: nové jméno s příponou .qdf emulátor odmítne s chybovou
+zprávou (použijte .mzq).
+
+## Quick Disk z příkazové řádky
+
+Quick Disk jde vložit už při startu emulátoru:
+
+```
+mz1500emu --qd hra.mzq
+mz1500emu --qd hra.qdf
+mz800emu --qd adresar-mzf --qd-readonly
+```
+
+`--qd <soubor>` vloží obraz `.mzq` nebo `.qdf` (formát se pozná podle
+hlavičky jako v dialogu Mount Image...) a přepne mechaniku na **MZ 1F11**;
+`--qd <adresář>` vloží adresář jako virtuální Quick Disk (jako Mount
+Directory...). Médium nahradí médium z INI, i když je mechanika na
+zavaděči Unicard (výchozí stav s připojeným Unicardem, viz další oddíl):
+pro tento běh se mechanika přepne na MZ 1F11 nebo na virtuální Quick Disk
+a Unicard zůstane připojený. Cesta a typ mechaniky se při ukončení uloží
+do INI stejně jako po vložení z menu (`--no-save-ini` ukládání vypne);
+příští start s připojeným Unicardem přepne mechaniku na zavaděč Unicard
+jako obvykle.
+
+`--qd-readonly` chrání Quick Disk proti zápisu jen pro tento běh (jako
+Write Protected v menu, ale bez zápisu do INI); platí i pro médium z INI
+a pro média vložená později. Obraz `.qdf` je chráněný vždy.
+
+Chybějící soubor nebo adresář nebo `--qd` zadaná dvakrát ukončí emulátor
+chybou ještě před startem. Obraz, který nejde otevřít (např. obraz QDF
+bez bloku), je chyba: v `--headless` emulátor skončí s kódem 3, v okně
+emulace zůstane v pauze a chyba jde na chybový výstup (stderr). Volby
+fungují ve všech binárkách (MZ-800, MZ-700, MZ-1500) i s `--mcp-pipe`.
+Spolu s `--run-mzf <soubor> --run-mzf-device qd` najde program spuštěný
+z příkazové řádky disk už v mechanice.
+
+## Quick Disk s připojeným Unicardem
+
+S připojeným Unicardem (výchozí nastavení) přepne emulátor Quick Disk na
+zavaděč Unicard (HW & Devices > Quick Disk > **Unicard Boot Loader**) při
+každém startu a pokaždé, když se Unicard připojí. Je to záměr: z Quick
+Disku se zavádí Unicard Manager (RESET + Q). Obraz .MZQ uložený v INI
+(`mz1f11_std_filepath`) se pak při startu nevloží, ani když byl vložený
+před ukončením emulátoru; INI si jeho cestu ponechá (a při ukončení
+uloží typ mechaniky UNICARD). Přepnutí Quick Disku v menu na **MZ 1F11**
+nebo odpojení Unicardu obraz z INI vloží, stejně jako start s odpojeným
+Unicardem; bez obrazu v INI zůstane mechanika prázdná. Přepnutí zpět na
+zavaděč Unicard uloženou cestu nemění.
+
 ## Storage mode (IMAGE / UNICARD)
 
 Volba se persistuje v INI klíči `mz1f11_storage_mode`.
@@ -80,22 +146,29 @@ zacházení:
 
 ## QDisk State debugger window
 
-Z menu DBG / "QDisk State" lze otevřít okno s kompletním stavem QD
-subsystému:
+Z menu DBG / "QDisk State" lze otevřít okno se stavem QD subsystému.
+Okno se obnovuje každý snímek; hodnota, která se změnila po aspoň půl
+sekundě klidu, je půl sekundy jantarová. Název pole v kódu emulátoru je
+v bublině nad jménem řádku. Okno zavře i klávesa Esc.
 
-- **Connection**: typ (IMAGE / VIRTUAL / UNICARD), connected flag
-- **Status flags**: IMG_READY, HEAD_HOME, IMG_SYNC, IMG_READONLY
-- **Channel A/B SIO**: aktuální registry WR0-WR7, RR0-RR2
-- **Image**: filename, image_position
-- **Handler info** (jen IMAGE/UNICARD): driver type (memory/file),
-  R/O status, dirty flag
-- **Storage mode + R/O 3-state**: user_readonly, fs_readonly, readonly
-- **Has unsaved changes**: live indikátor (dirty / clean)
-- **Virtual scan** (jen VIRTUAL): počet souborů, aktuální file_num,
-  open MZF info
+- **Drive status**: stavové slovo mechaniky jako hex a čtyři buňky
+  READONLY, SYNC, HEAD HOME, READY (bity IMG_READONLY, IMG_SYNC,
+  HEAD_HOME, IMG_READY); pod jménem režim (Image / Virtual / Unicard)
+  a stav připojení.
+- **SIO registers**: tabulka se sloupci Channel A a Channel B a řádky
+  WR0 až WR7 a RR0 až RR2, každý hex a osm buněk s bity. Pod tabulkou
+  Register pointer A / B (registr vybraný pro příští zápis na řídicí
+  port).
+- **Drive / Storage**: File, Head position (bytes) s ukazatelem polohy,
+  Storage mode, Read-only (výsledná ochrana a v závorce důvody user /
+  file system), Output CRC16, Image open, Handler type, Handler status,
+  Buffer size, Size requested at open, Buffer written, Unsaved changes,
+  Changes in RAM. Řádky ovladače obrazu mají pomlčku, když obraz není
+  otevřený nebo ovladač nedrží obraz v paměti.
+- **Virtual mode** (jen režim VIRTUAL): Virtual state, Files, Current
+  file, Saved file name, MZF body size, MZF file (open / closed).
 
-Okno se refreshuje automaticky při každém ImGui rendru. Open/close
-přes menu DBG / "QDisk State" (toggle).
+Open/close přes menu DBG / "QDisk State" (toggle).
 
 ## Snapshot kompatibilita
 

@@ -24,6 +24,78 @@ reports it. Right after the submenu opens, a click may end with the
 message "Still checking whether the file exists. Try again in a moment"
 until the emulator finds out in the background whether the files exist.
 
+## QDF images (read only)
+
+IMAGE mode accepts, besides an .MZQ image, also an image in the QDF format
+(a .qdf file: the header `-QD format-` followed by the recording of the
+disk as the drive read it, with gaps between the blocks). The Mount
+Image... dialog offers both extensions; the format is recognized by the
+header, not by the extension. The emulator converts a QDF image into an
+MZQ image in memory and always inserts it **write protected**: the menu
+shows an orange `[FS R/O]` next to Write Protected and a program that
+writes to the disk gets the write-protect error. The emulator never
+writes to a .qdf file. The checksums of the blocks (CRC-16) are checked
+on insertion; a block with a wrong checksum is loaded too and the
+emulator prints a warning on the standard error output. To write to a
+disk, use an .MZQ image.
+
+A QDF file larger than 331 848 bytes (four times the length of the
+emulated disk plus the header) is not inserted; neither is a QDF image
+without a single block. A new image created by typing a new name in the
+Mount Image... dialog is always an .MZQ image: a new name with the .qdf
+extension is refused with an error message (use .mzq).
+
+## Quick Disk from the command line
+
+A Quick Disk can be inserted already when the emulator starts:
+
+```
+mz1500emu --qd game.mzq
+mz1500emu --qd game.qdf
+mz800emu --qd mzf-directory --qd-readonly
+```
+
+`--qd <file>` inserts an `.mzq` or `.qdf` image (the format is
+recognized by the header, as in the Mount Image... dialog) and switches
+the drive to **MZ 1F11**; `--qd <directory>` inserts the directory as a
+virtual Quick Disk (as Mount Directory...). The medium replaces the one
+from the INI, also when the drive is on the Unicard boot loader (the
+default with a connected Unicard, see the next section): for this run
+the drive switches to MZ 1F11 or to the virtual Quick Disk and Unicard
+stays connected. The path and the drive type are saved to the INI at exit
+like a medium inserted from the menu (`--no-save-ini` turns saving off);
+the next start with a connected Unicard switches the drive back to the
+Unicard boot loader as usual.
+
+`--qd-readonly` write-protects the Quick Disk for this run only (like
+Write Protected in the menu, but without writing to the INI); it also
+applies to a medium from the INI and to media inserted later. A `.qdf`
+image is write-protected always.
+
+A missing file or directory or `--qd` given twice ends the emulator with
+an error before it starts. An image that cannot be opened (for example a
+QDF image without a block) is an error: in `--headless` the emulator
+exits with code 3, in the window the emulation stays paused and the error
+goes to the error output (stderr). The options work in all binaries
+(MZ-800, MZ-700, MZ-1500) and with `--mcp-pipe`. Together with
+`--run-mzf <file> --run-mzf-device qd` the program started from the
+command line finds the disk already in the drive.
+
+## Quick Disk with a connected Unicard
+
+With a connected Unicard (the default setting) the emulator switches the
+Quick Disk to the Unicard boot loader (HW & Devices > Quick Disk >
+**Unicard Boot Loader**) at every start and whenever Unicard is
+connected. This is intended: the Unicard Manager boots from the Quick
+Disk (RESET + Q). The .MZQ image saved in the INI file
+(`mz1f11_std_filepath`) is then not inserted at startup, even when it was
+inserted before the emulator exited; the INI file keeps its path (and
+saves the drive type UNICARD on exit). Switching the Quick Disk to
+**MZ 1F11** in the menu, or disconnecting Unicard, inserts the image
+from the INI file, the same as a start with Unicard disconnected; with
+no image in the INI file the drive stays empty. Switching back to the
+Unicard boot loader keeps the saved path.
+
 ## Storage mode (IMAGE / UNICARD)
 
 The choice is persisted in the INI key `mz1f11_storage_mode`.
@@ -84,22 +156,31 @@ handling:
 
 ## QDisk State debugger window
 
-From the menu DBG / "QDisk State" a window can be opened with the
-complete QD subsystem state:
+From the menu DBG / "QDisk State" a window can be opened with the QD
+subsystem state. The window refreshes every frame; a value that changed
+after at least half a second of quiet is amber for half a second. The
+name of the field in the emulator code is in the tooltip of the row
+name. The Esc key closes the window too.
 
-- **Connection**: type (IMAGE / VIRTUAL / UNICARD), connected flag
-- **Status flags**: IMG_READY, HEAD_HOME, IMG_SYNC, IMG_READONLY
-- **Channel A/B SIO**: current registers WR0-WR7, RR0-RR2
-- **Image**: filename, image_position
-- **Handler info** (IMAGE/UNICARD only): driver type (memory/file),
-  R/O status, dirty flag
-- **Storage mode + R/O 3-state**: user_readonly, fs_readonly, readonly
-- **Has unsaved changes**: live indicator (dirty / clean)
-- **Virtual scan** (VIRTUAL only): file count, current file_num, open
-  MZF info
+- **Drive status**: the drive state word in hex and four cells READONLY,
+  SYNC, HEAD HOME, READY (bits IMG_READONLY, IMG_SYNC, HEAD_HOME,
+  IMG_READY); under the name the mode (Image / Virtual / Unicard) and
+  the connection state.
+- **SIO registers**: a table with the columns Channel A and Channel B
+  and the rows WR0 to WR7 and RR0 to RR2, each in hex and as eight bit
+  cells. Under the table Register pointer A / B (the register selected
+  for the next write to the control port).
+- **Drive / Storage**: File, Head position (bytes) with a position bar,
+  Storage mode, Read-only (the effective protection and, in brackets,
+  the reasons user / file system), Output CRC16, Image open, Handler
+  type, Handler status, Buffer size, Size requested at open, Buffer
+  written, Unsaved changes, Changes in RAM. The image handler rows show
+  a dash when no image is open or the handler does not keep the image
+  in memory.
+- **Virtual mode** (VIRTUAL mode only): Virtual state, Files, Current
+  file, Saved file name, MZF body size, MZF file (open / closed).
 
-The window refreshes automatically on every ImGui render. Open/close
-via menu DBG / "QDisk State" (toggle).
+Open/close via menu DBG / "QDisk State" (toggle).
 
 ## Snapshot compatibility
 

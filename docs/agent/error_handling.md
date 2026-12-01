@@ -25,6 +25,15 @@ by the emulator, so another version may differ):
   it converts what it can (`true` to 1, `"2"` to 2, `2.0` to 2) and the
   tool then runs with the converted value, so pass the exact JSON
   types.
+- **An unknown argument name** (a typo, or a name from another tool, for
+  example `max_frames` where `emu_run_until_addr` has `deadline_frames`):
+  refused the same way, before the tool runs, with `... validation error
+  ... <name> Extra inputs are not permitted`. Older wrappers ignored
+  unknown arguments silently and ran the tool with the defaults.
+- **An integer argument given as text that is not a number** (for
+  example `"F633"` without `0x` or `h`, `"12b"`, `"1.5"`): refused the
+  same way, with `... invalid number 'F633': use decimal 63027, hex
+  0xF633 / F633h ...`. The accepted forms are in `emulator://docs/numbers`.
 
 ## How a request is processed
 
@@ -142,6 +151,20 @@ compatibility and does **not** mean the ID is unknown.
   protection stays until the image leaves that drive: to write through
   the second drive, `emu_media_eject` the image from both drives and
   insert it into the second one only, or insert a copy of the file.
+- `emu_media_insert(slot="qd")` accepts a Quick Disk image in the MZQ
+  format and in the QDF format (16-byte header `-QD format-`, the raw
+  stream of the disk). The format is recognized by the header, not by
+  the extension. A QDF image is converted to the MZQ stream in memory
+  and is always inserted **write-protected**, whatever `ro` says: the
+  emulator never writes to a `.qdf` file. The resource
+  `emulator://periph/qd` shows it as `readonly: true` and
+  `fs_readonly: true`, the Quick Disk menu as `[FS R/O]`; a write by the emulated program
+  ends with the write-protect state of the drive (SIO RR0 CTS = 0).
+  Blocks with a bad CRC-16 are converted too, with a warning on the
+  emulator's stderr. To write to the disk, use an MZQ image. A QDF file
+  larger than 331 848 bytes, or one without a single block, is refused
+  (the call fails, the drive stays empty and `emulator://periph/qd`
+  shows `readonly: false`, `fs_readonly: false`).
 - Bundled Python wrapper: any tool result may carry `restarted: true`
   and `restart_reason` (a failed call: error text ending with
   `[restarted: true; ...]`). It means the previous backend ended

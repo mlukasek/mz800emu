@@ -186,6 +186,16 @@ static const st_DBGAPI_CMD_PROPS s_cmd_props[DBGAPI_CMD_COUNT] = {
      * zapíše jako událost cmt next / prev / seek (replay_dbg_cmt_op()). */
     [ DBGAPI_CMD_CMT_LOAD_DIRECTLY ] = { DBGAPI_CMD_KIND_MUTATES, REPLAY_DBG_FORBIDDEN },
     [ DBGAPI_CMD_CMT_TAPE_STEP ] = { DBGAPI_CMD_KIND_MUTATES, REPLAY_DBG_RECORD },
+    /* Sběr konfigurace jádra pro uložení INI za běhu: čte stav zařízení
+     * do prvků konfigurace, stav stroje nemění. */
+    [ DBGAPI_CMD_CFG_COLLECT_CORE ] = { DBGAPI_CMD_KIND_READ, REPLAY_DBG_ALLOW },
+    /* Krok zpět řídí běh nad přehráváním (načte checkpoint a dojede), do
+     * záznamu nepatří; mimo přehrávání jen vrátí "history_begin". */
+    [ DBGAPI_CMD_STEP_BACK ] = { DBGAPI_CMD_KIND_RUN_CONTROL, REPLAY_DBG_ALLOW },
+    [ DBGAPI_CMD_HISTORY_INFO ] = { DBGAPI_CMD_KIND_READ, REPLAY_DBG_ALLOW },
+    [ DBGAPI_CMD_HISTORY_CONFIG ] = { DBGAPI_CMD_KIND_DEBUG_CONFIG, REPLAY_DBG_ALLOW },
+    /* Záložky poloh jsou data debuggeru, stav stroje nemění. */
+    [ DBGAPI_CMD_HISTORY_BOOKMARK ] = { DBGAPI_CMD_KIND_DEBUG_CONFIG, REPLAY_DBG_ALLOW },
     [ DBGAPI_CMD_TRACE_START ] = { DBGAPI_CMD_KIND_DEBUG_CONFIG, REPLAY_DBG_ALLOW },
     [ DBGAPI_CMD_TRACE_STOP ] = { DBGAPI_CMD_KIND_DEBUG_CONFIG, REPLAY_DBG_ALLOW },
     [ DBGAPI_CMD_TRACE_RESET ] = { DBGAPI_CMD_KIND_DEBUG_CONFIG, REPLAY_DBG_ALLOW },

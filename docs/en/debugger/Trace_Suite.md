@@ -84,7 +84,7 @@ user did not pass a per-subsys option.
 
 Debugger Settings -> Trace Suite -> [All channels | CPU Track | IORQ Log | Interrupt Log | HW Log | Marker Log]
 
-Per-subsystem: radio (Off / Only With Debug Window / Always), a Save on Exit
+Per-subsystem: radio (Off / With Window / Always), a Save on Exit
 toggle, a "Max size [MB]" field (max recording size per channel; 0 = unlimited),
 a "Chunk [MB]" field (RAM buffer size before a flush to disk) and "Set
 directory..." (choose the output directory). Size / directory changes take
@@ -144,7 +144,10 @@ Per-subsystem section in `mz800emu.ini` / `mz1500emu.ini`. Numbers in the
 configuration file are **hexadecimal**, the way the emulator writes them
 (`chunk_mb = 0x40` means 64 MB); a value without the `0x` prefix is read as
 hexadecimal too (`chunk_mb = 64` would mean 100 MB, and
-`pc_range_hi = 65535` is out of range and keeps the default):
+`pc_range_hi = 65535` is out of range and keeps the default). A value the
+emulator cannot use (not a hexadecimal number, or out of range) is reported
+by a `WARNING: config file ...` line on the console (on Windows start the
+emulator with `--console`):
 
 ```ini
 [TRACE_CPUTRACK]
@@ -411,8 +414,8 @@ Covered event classes:
   (entry in the IM 2 table), high 16 bits = isr_addr (= ISR address that
   the Z80 will load into PC). Source_chip distinguishes the vector
   source: `PIOZ80_PORT_A` / `_PORT_B` (vector from the PIOZ80 daisy
-  chain), `CTC2` / `FDC` (INT pin pulled, vector = 0, dispatch onto
-  (I:00)), `VECTOR_BUS_LATCH` (other / not resolvable). Key for
+  chain), `CTC2` / `FDC` (INT pin pulled, vector = last byte left on
+  the data bus), `VECTOR_BUS_LATCH` (other / not resolvable). Key for
   debugging ISR dispatch.
 
 ### hwlog (24 B)

@@ -33,6 +33,8 @@ add_subdirectory(libs/mz1p16)
 add_subdirectory(devices/pcg700)
 add_subdirectory(devices/suc80)
 add_subdirectory(devices/kp80)
+add_subdirectory(devices/qdisk_qdf)
+add_subdirectory(devices/pcg1500)
 
 # Lib (lib + emu core + stuby)
 add_subdirectory(libs/cfgfile)
@@ -54,6 +56,9 @@ add_subdirectory(audio)
 # Python testy pomocných skriptů z docs/tools/ (bez Pythonu se neregistrují)
 add_subdirectory(tools)
 
+# Neinteraktivní režim chyb (podprocesy s pomocnou binárkou)
+add_subdirectory(mzfatal)
+
 # Informace o buildu: generátor build_revision.c a volba --version
 add_subdirectory(buildinfo)
 
@@ -66,6 +71,7 @@ add_subdirectory(snapshot)
 add_subdirectory(replay)
 add_subdirectory(baseui)
 add_subdirectory(recent_media)
+add_subdirectory(version_check)
 
 # UI
 add_subdirectory(ui)

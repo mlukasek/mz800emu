@@ -9,7 +9,7 @@ ale emulační smyčka běží normálně.
 ```
 mz800emu --headless
 mz800emu --headless --run-mzf <cesta-k-programu.mzf>
-mz800emu --headless --no-first-run-windows
+mz800emu --headless --no-version-check
 ```
 
 Proces běží do externího ukončení (`Ctrl+C` na Linuxu, `taskkill /F /IM
@@ -37,7 +37,7 @@ konce automatického běhu (viz [Automatické běhy](#automatické-běhy)).
 | Konzole stdout/stderr | jen v `FORCE_CONSOLE=1` buildu (viz níže) |
 | GUI okno | **ne** (přeskočeno) |
 | Audio výstup | **ne** (no-op SDL audio device) |
-| Tempo emulace | podle systémových hodin: 100 % = reálný čas (MZ-800: 50 snímků/s), vlastní rychlost i MAX SPEED jako v okně |
+| Tempo emulace | podle systémových hodin: 100 % = reálný čas podle krystalu (MZ-800: 50,036 snímku/s, MZ-1500: 59,923), vlastní rychlost i MAX SPEED jako v okně |
 | ImGui debugger | **ne** (kontext se nevytvoří) |
 
 Bezhlavá emulace tedy běží v reálném čase. Pro rychlejší běh (testy, dávky) zvolte rychlost při startu volbou `--speed` (`--speed max` = MAX SPEED, `--speed 400` = čtyřnásobek reálné rychlosti; platné jsou 1-4000 %), nebo ji změňte za běhu MCP nástrojem `set_speed`. Volba `--speed` platí pro `mz800emu --headless`; s `--mcp-pipe` se `--speed` odmítne (`Unknown option: --speed`, start skončí chybou); v pipe režimu rychlost nastavte nástrojem `set_speed`.
@@ -98,6 +98,14 @@ mz800emu --headless --speed max --run-mzf test.mzf \
 
 Kód 3 za neplatnou volbu se použije jen tehdy, když je zadaná některá
 volba automatického běhu; jinak neplatná volba vrací 1 jako dřív.
+
+Vnitřní chyba emulátoru v `--headless` nikdy nečeká na chybový dialog:
+emulátor zapíše na stderr jeden řádek začínající `MZFATAL` a skončí kódem
+70 (neúspěšná vnitřní kontrola), 71 (abort) nebo 72 (pád). Soubor
+s výsledkem se v tom případě nezapíše. Tyto tři kódy leží v rozsahu volném
+pro kódy programu; rozliší je řádek `MZFATAL` na stderr a chybějící soubor
+s výsledkem. Proměnná prostředí `MZ800EMU_FATAL_LOG` s cestou k souboru
+zajistí, že se řádky `MZFATAL` připíší i do tohoto souboru.
 
 ### Soubor s výsledkem a artefakty
 

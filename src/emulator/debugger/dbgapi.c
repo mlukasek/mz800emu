@@ -769,6 +769,10 @@ static uint8_t dbgapi_last_instr_read_cb(uint16_t addr, void *user_data)
  *  - Pokud add selže, vrátí false a p->id zůstane -1 (rollback není
  *    potřeba - nic se nevytvořilo).
  *  - Po úspěšném add aplikuje zbytek update_mask přes setter cestu níže.
+ *  - `enabled` (UM_ENABLED, jinak true) se uplatní až po všech ostatních
+ *    polích, tedy s výsledným typem a adresou. PC_EXEC na adrese, kterou
+ *    v mapě PC drží jiný BP, zůstane vypnutý bez selhání příkazu; stav
+ *    vrací p->out_enabled a p->out_conflict_id (breakpoints_pc_conflict_id()).
  *
  * Pokud allow_create == false (= CMD_BP_UPDATE):
  *  - p->id musí ukazovat na existující BP. Pokud
@@ -822,8 +826,12 @@ static bool dbgapi_emu_bp_apply_update ( st_DBGAPI_BP_UPDATE_PARAM *p, bool allo
     uint64_t mask = p->update_mask;
     bool ok = true;
 
-    /* === Identifikace === */
-    if ( mask & DBGAPI_BP_UM_ENABLED )
+    /* === Identifikace ===
+     * Při vytvoření se enabled uplatní až na konci (viz níže): add_auto
+     * založí BP jako PC_EXEC na init_addr a teprve settery níže mu dají
+     * typ a adresu, takže dřívější set_enabled by narazil na konflikt
+     * v mapě PC i u BP, který mapu PC nepoužívá (MEM_W, IORQ, ...). */
+    if ( !allow_create && ( mask & DBGAPI_BP_UM_ENABLED ) )
         ok &= breakpoints_set_enabled ( target_id, p->enabled );
     if ( mask & DBGAPI_BP_UM_AUTO_NAME )
         ok &= breakpoints_set_auto_name ( target_id, p->auto_name );
@@ -931,6 +939,19 @@ static bool dbgapi_emu_bp_apply_update ( st_DBGAPI_BP_UPDATE_PARAM *p, bool allo
         ok &= breakpoints_set_fwd_min_interval_ms ( target_id, p->fwd_min_interval_ms );
     if ( mask & DBGAPI_BP_UM_FWD_MAX_FIRES )
         ok &= breakpoints_set_fwd_max_fires ( target_id, p->fwd_max_fires );
+
+    if ( allow_create )
+    {
+        /* Výsledný stav: požadovaný (UM_ENABLED), jinak zapnutý jako po
+         * add_auto bez konfliktu. Jen PC_EXEC na adrese, kterou drží jiný
+         * BP, zapnout nejde; to není chyba vytvoření, volající to pozná
+         * z out_enabled a out_conflict_id. */
+        bool want = ( mask & DBGAPI_BP_UM_ENABLED ) ? p->enabled : true;
+        (void) breakpoints_set_enabled ( target_id, want );
+        st_BPT *nb = breakpoints_find_by_id ( target_id );
+        p->out_enabled = nb ? nb->enabled : false;   /* jako bp_list */
+        p->out_conflict_id = breakpoints_pc_conflict_id ( target_id );
+    };
 
     return ok;
 }
@@ -1181,6 +1202,11 @@ const char *dbgapi_cmd_to_str(en_DBGAPI_CMD cmd)
         case DBGAPI_CMD_CMT_TAPE_CONVERT_BLOCK:         return "cmt_tape_convert_block";
         case DBGAPI_CMD_CMT_LOAD_DIRECTLY:              return "cmt_load_directly";
         case DBGAPI_CMD_CMT_TAPE_STEP:                  return "cmt_tape_step";
+        case DBGAPI_CMD_CFG_COLLECT_CORE:               return "cfg_collect_core";
+        case DBGAPI_CMD_STEP_BACK:                      return "step_back";
+        case DBGAPI_CMD_HISTORY_INFO:                   return "history_info";
+        case DBGAPI_CMD_HISTORY_BOOKMARK:               return "history_bookmark";
+        case DBGAPI_CMD_HISTORY_CONFIG:                 return "history_config";
         /* mcp-debug-control request 0021 - deterministický frame-bounded run */
         case DBGAPI_CMD_RUN_FRAMES:                     return "run_frames";
     };
@@ -2130,6 +2156,7 @@ static bool dbgapi_state_observe_fill ( st_DBGAPI_STATE_OBSERVE_PARAM *p )
     p->frame_ticks = (uint32_t) g_gdg.total_elapsed.ticks;
     p->ticks = gdg_get_total_ticks ( );
     p->total_cycles = g_mzarch_main.cpu->total_cycles;
+    p->step = g_mzarch_main.step_count;
 
     bool regions_fresh = false;
     for ( uint32_t i = 0; i < p->window_count; i++ )
@@ -2429,10 +2456,12 @@ static bool dbgapi_cpu_flags_cond_check ( st_DBGAPI_CPU_FLAGS *p, const z80_t *c
  * @param elm Element.
  * @return Text hodnoty (g_strdup, uvolňuje volající přes g_free), NULL
  *         = element přímou číselnou vazbu nemá.
- * @pre Emu vlákno. Čte jedno zarovnané číslo: proměnné zařízení mění
- *      emu vlákno (zásahy UI jdou přes frontu), proměnné zobrazení
- *      (DISPLAY) mění UI vlákno přímo, pak je výsledek stará nebo nová
- *      hodnota.
+ * @pre Vlákno vlastníka prvku (prvek jádra emu vlákno, prvek UI vlákno
+ *      UI, viz dbgapi_settings_get_fill()). Čte jedno zarovnané číslo:
+ *      proměnné zařízení mění emu vlákno (zásahy UI jdou přes frontu).
+ *      Proměnné prvků jádra sekce DISPLAY a zesílení AUDIO mění i UI
+ *      vlákno přímo z menu (jeden int / float bez vazby na další stav),
+ *      pak je výsledek stará nebo nová hodnota.
  */
 static char *dbgapi_settings_live_value ( st_CFGELEMENT *elm )
 {
@@ -2454,6 +2483,118 @@ static char *dbgapi_settings_live_value ( st_CFGELEMENT *elm )
         default:
             return NULL;
     };
+}
+
+
+/**
+ * @brief Přečte hodnotu prvku INI a navázané proměnné do parametru SETTINGS_GET.
+ *
+ * Vyplní out_value (hodnota prvku podle typu), out_type, out_live
+ * (dbgapi_settings_live_value(), u `[CMT] run_mzf_device` nastavení
+ * modulu bootstrap_device) a out_result (0, u nepodporovaného typu -3).
+ * Přístup zapíše do kontrolního záznamu vláken (cfgmain_audit_access()).
+ *
+ * @param p Parametr příkazu (IN module, element; OUT out_*).
+ * @param elm Prvek nalezený podle p->module a p->element.
+ * @return true = přečteno (out_result 0).
+ * @pre Vlákno vlastníka prvku: prvek jádra vlákno emulátoru (handler
+ *      SETTINGS_GET), prvek UI vlákno UI (dbgapi_settings_get_ui_owned()).
+ * @post out_value a out_live alokované přes g_strdup (při neúspěchu NULL).
+ */
+static bool dbgapi_settings_get_fill ( st_DBGAPI_SETTINGS_PARAM *p, st_CFGELEMENT *elm )
+{
+    cfgmain_audit_access ( "get", elm->owner == CFGOWNER_UI, p->module, p->element );
+    p->out_value = NULL;
+    p->out_type = DBGAPI_SETTINGS_TYPE_UNKNOWN;
+    p->out_live = dbgapi_settings_live_value ( elm );
+    if ( !p->out_live && bootdev_cfg_is_key ( p->module, p->element ) )
+    {
+        /* [CMT] run_mzf_device: element drží INI hodnotu, menu mění
+         * nastavení modulu bootstrap_device (pod jeho zámkem) */
+        char dev[ BOOTDEV_TEXT_MAX ];
+        bootdev_setting_get_text ( dev, sizeof ( dev ) );
+        p->out_live = g_strdup ( dev );
+    };
+    switch ( elm->type )
+    {
+        case CFGENTYPE_UNSIGNED:
+        {
+            unsigned v = cfgelement_get_unsigned_value ( elm );
+            p->out_value = g_strdup_printf ( "%u", v );
+            p->out_type  = DBGAPI_SETTINGS_TYPE_UNSIGNED;
+            break;
+        };
+        case CFGENTYPE_BOOL:
+        {
+            int v = cfgelement_get_bool_value ( elm );
+            p->out_value = g_strdup ( v ? "true" : "false" );
+            p->out_type  = DBGAPI_SETTINGS_TYPE_BOOL;
+            break;
+        };
+        case CFGENTYPE_TEXT:
+        {
+            char *v = cfgelement_get_text_value ( elm );
+            p->out_value = g_strdup ( v ? v : "" );
+            p->out_type  = DBGAPI_SETTINGS_TYPE_TEXT;
+            break;
+        };
+        case CFGENTYPE_KEYWORD:
+        {
+            char *kw = cfgelement_get_keyword_by_value ( elm );
+            p->out_value = g_strdup ( kw ? kw : "" );
+            p->out_type  = DBGAPI_SETTINGS_TYPE_KEYWORD;
+            break;
+        };
+        case CFGENTYPE_FLOAT:
+        {
+            float v = cfgelement_get_float_value ( elm );
+            p->out_value = g_strdup_printf ( "%g", (double) v );
+            p->out_type  = DBGAPI_SETTINGS_TYPE_FLOAT;
+            break;
+        };
+        default:
+            break;
+    };
+    if ( !p->out_value )
+    {
+        p->out_result = -3;
+        g_free ( p->out_live );
+        p->out_live = NULL;
+        return false;
+    };
+    p->out_result = 0;
+    return true;
+}
+
+
+bool dbgapi_settings_get_ui_owned ( st_DBGAPI_SETTINGS_PARAM *p )
+{
+    if ( !p || !p->module || !p->element || !p->out_ui_elm )
+    {
+        if ( p ) p->out_result = -1;
+        return false;
+    };
+    return dbgapi_settings_get_fill ( p, (st_CFGELEMENT *) p->out_ui_elm );
+}
+
+
+bool dbgapi_ui_cfg_save_runtime ( void )
+{
+    /* 1. sběr modulů jádra na vlákně emulátoru (háčky save čtou stav
+     *    zařízení); toto vlákno čeká a prvků se nedotýká */
+    en_DBGAPI_SUBMIT_STATUS st = dbgapi_ui_submit_cmd_sync_ex ( &g_dbgapi_cmdrq_queue,
+                                                                DBGAPI_CMD_CFG_COLLECT_CORE,
+                                                                DBGAPI_CMD_ORIGIN_INTERNAL,
+                                                                NULL, NULL,
+                                                                DBGAPI_UI_CFG_SAVE_TIMEOUT_MS );
+    if ( st != DBGAPI_SUBMIT_OK )
+    {
+        fprintf ( stderr, "%s(): core configuration not collected (status %d), INI not saved now\n",
+                  __func__, (int) st );
+        return false;
+    };
+    /* 2. sběr modulů UI a zápis souboru na tomto vlákně */
+    return cfgmain_runtime_write ( );
 }
 
 
@@ -2951,7 +3092,8 @@ void dbgapi_emu_dispatch(st_DBGAPI_CMDRQ *rq)
     /* Záznam vstupů (replay.h): při záznamu odmítne zásah, který záznam
      * neumí zopakovat, a zásah v pauze mimo hranici snímku. Bez záznamu
      * jedno čtení. */
-    const bool rp_refused = !rev_stop && (g_replay_mode != REPLAY_MODE_OFF) && !replay_dbg_before(rq);
+    const bool rp_gate = (g_replay_mode != REPLAY_MODE_OFF) || replay_hist_active();
+    const bool rp_refused = !rev_stop && rp_gate && !replay_dbg_before(rq);
 
     /*
      * Dispatch příkazů — zatím základní implementace.
@@ -3503,7 +3645,8 @@ void dbgapi_emu_dispatch(st_DBGAPI_CMDRQ *rq)
              * Po návratu je p->id naplněno přiděleným ID (= caller ho
              * potřebuje pro REMOVE). breakpoints_add_auto vrátí -1 při
              * fatální chybě (přetečení ID), jinak vždy přidělí ID a v
-             * případě konfliktu na adrese nastaví enabled=false.
+             * případě konfliktu na adrese nastaví enabled=false; to
+             * hlásí p->enabled a p->conflict_id (ID BP, který adresu drží).
              *
              * V1.C.3: po úspěšném add propagujeme rq->cmd_origin do
              * vytvořeného BP (= owner attribution pro GUI badge). */
@@ -3514,20 +3657,13 @@ void dbgapi_emu_dispatch(st_DBGAPI_CMDRQ *rq)
                 if (new_id > 0)
                 {
                     p->id = new_id;
-                    /* Propaguj origin do nově vytvořeného BP. find_by_id()
-                     * je v breakpoints.c static - použijeme lineární scan
-                     * přes breakpoints_get_count() + breakpoints_get_by_index(). */
-                    int total = (int)g_breakpoints.breakpoints->len;
-                    for (int i = 0; i < total; i++)
-                    {
-                        st_BPT *bp = &g_array_index(g_breakpoints.breakpoints,
-                                                     st_BPT, i);
-                        if (bp->id == new_id)
-                        {
-                            bp->cmd_origin = rq->cmd_origin;
-                            break;
-                        }
-                    }
+                    /* Obsazená adresa: add_auto nový BP vypne; volající
+                     * (MCP) to musí vidět, ne jen printf na stdout. */
+                    st_BPT *nb = breakpoints_find_by_id ( new_id );
+                    p->enabled = nb ? nb->enabled : false;   /* jako bp_list */
+                    p->conflict_id = breakpoints_pc_conflict_id ( new_id );
+                    /* Propaguj origin do nově vytvořeného BP. */
+                    if ( nb ) nb->cmd_origin = rq->cmd_origin;
                     rq->success = true;
                 }
                 else
@@ -6089,6 +6225,139 @@ void dbgapi_emu_dispatch(st_DBGAPI_CMDRQ *rq)
             break;
         }
 
+        /* --- Krok zpět (timetravel.h) ---
+         * Načte stav osy přehrávání před cílem a dojede na cílové číslo
+         * kroku jedním během (důvod pauzy step_back). */
+        case DBGAPI_CMD_STEP_BACK:
+        {
+            st_DBGAPI_STEP_BACK_PARAM *p = (st_DBGAPI_STEP_BACK_PARAM *) rq->data_ptr;
+            st_DBGAPI_RUN_START_RESULT *r = (st_DBGAPI_RUN_START_RESULT *) rq->result_ptr;
+            if ( !p )
+            {
+                rq->success = false;
+                break;
+            };
+            if ( !EMULATOR_TEST_PAUSED )
+            {
+                p->start = TIMETRAVEL_START_NOT_PAUSED;
+                if ( r )
+                {
+                    r->status = DBGAPI_RUN_TO_PAUSED_ONLY;
+                    r->step = false;
+                    r->run_seq = run_log_current ( NULL );
+                };
+                emulator_pause ( true );
+                rq->success = true;
+                break;
+            };
+            uint64_t seq = run_control_seq_for_start ( );
+            st_TIMETRAVEL_REQ req;
+            memset ( &req, 0, sizeof ( req ) );
+            req.mode = ( p->mode >= TIMETRAVEL_MODE_INTO && p->mode <= TIMETRAVEL_MODE_BACK )
+                       ? (en_TIMETRAVEL_MODE) p->mode : TIMETRAVEL_MODE_INTO;
+            req.count = p->count;
+            req.addr = p->addr;
+            req.max_frames = p->max_frames;
+            req.timeout_ms = p->timeout_ms;
+            req.addr_end = p->addr_end;
+            req.only_changes = p->only_changes;
+            req.seek = p->seek;
+            req.force_scan = p->force_scan;
+            req.before_step = p->before_step;
+            req.step = p->step;
+            p->start = (int) timetravel_start ( &req, &p->result );
+            if ( r )
+            {
+                r->status = DBGAPI_RUN_TO_STARTED;
+                r->step = false;
+                r->run_seq = ( p->start == TIMETRAVEL_START_RUNNING ) ? seq : run_log_current ( NULL );
+            };
+            if ( p->start == TIMETRAVEL_START_RUNNING ) emulator_pause ( false );
+            rq->success = true;
+            break;
+        }
+
+        case DBGAPI_CMD_HISTORY_BOOKMARK:
+        {
+            st_DBGAPI_HISTORY_BOOKMARK_PARAM *p = (st_DBGAPI_HISTORY_BOOKMARK_PARAM *) rq->data_ptr;
+            if ( !p )
+            {
+                rq->success = false;
+                break;
+            };
+            p->name[sizeof ( p->name ) - 1] = '\0';
+            p->count = 0;
+            switch ( p->op )
+            {
+                case DBGAPI_HISTORY_BOOKMARK_SET:
+                    p->status = (int) timetravel_bookmark_set ( p->name, &p->items[0] );
+                    if ( p->status == TIMETRAVEL_BM_OK ) p->count = 1;
+                    break;
+                case DBGAPI_HISTORY_BOOKMARK_DELETE:
+                    p->status = (int) timetravel_bookmark_delete ( p->name );
+                    break;
+                case DBGAPI_HISTORY_BOOKMARK_GET:
+                    p->status = (int) timetravel_bookmark_get ( p->name, &p->items[0] );
+                    if ( p->status == TIMETRAVEL_BM_OK ) p->count = 1;
+                    break;
+                default:
+                    p->count = timetravel_bookmark_list ( p->items, TIMETRAVEL_BOOKMARK_MAX );
+                    p->back_depth = timetravel_back_depth ( );
+                    p->status = TIMETRAVEL_BM_OK;
+                    break;
+            };
+            rq->success = true;
+            break;
+        }
+
+        case DBGAPI_CMD_HISTORY_INFO:
+        {
+            st_DBGAPI_HISTORY_INFO_PARAM *p = (st_DBGAPI_HISTORY_INFO_PARAM *) rq->data_ptr;
+            if ( !p )
+            {
+                rq->success = false;
+                break;
+            };
+            st_REPLAY_TT_INFO info;
+            (void) replay_tt_info ( &info );
+            p->available = info.available;
+            p->source = info.source;
+            p->reason = info.reason;
+            p->begin_step = info.begin_step;
+            p->begin_ticks = info.begin_ticks;
+            p->step = g_mzarch_main.step_count;
+            p->ticks = gdg_get_total_ticks ( );
+            p->frame = info.frame;
+            p->end_frame = info.end_frame;
+            p->checkpoints = info.checkpoints;
+            p->busy = timetravel_busy ( );
+            p->pc = (uint16_t) g_mzarch_main.cpu->pc;
+            p->screens = (uint64_t) g_gdg.total_elapsed.screens;
+            p->frame_ticks = (uint32_t) g_gdg.total_elapsed.ticks;
+            replay_hist_get_status ( &p->hist );
+            rq->success = true;
+            break;
+        }
+
+        /* Režim historie (replay.h): zapnutí z MCP, rozpočet, interval,
+         * převzetí řízení v minulosti. Chyba nic nezmění. */
+        case DBGAPI_CMD_HISTORY_CONFIG:
+        {
+            st_DBGAPI_HISTORY_CONFIG_PARAM *p = (st_DBGAPI_HISTORY_CONFIG_PARAM *) rq->data_ptr;
+            if ( !p )
+            {
+                rq->success = false;
+                break;
+            };
+            char err[sizeof ( p->error )];
+            err[0] = '\0';
+            const char *e = replay_hist_config ( p->enabled, p->budget_mb, p->interval, p->truncate_here,
+                                                 p->set_setting ? p->setting : -1, err, sizeof ( err ) );
+            g_strlcpy ( p->error, e ? e : "", sizeof ( p->error ) );
+            rq->success = ( e == NULL );
+            break;
+        }
+
         /* --- Deadline běhu v emulovaném čase (run-control) ---
          * MCP ho nastaví v pauze těsně před příkazem, který spustí běh,
          * a při selhání toho příkazu ho zruší. Platí do nejbližší pauzy. */
@@ -6756,6 +7025,8 @@ void dbgapi_emu_dispatch(st_DBGAPI_CMDRQ *rq)
             st_DBGAPI_MEDIA_PARAM *p =
                 (st_DBGAPI_MEDIA_PARAM *) rq->data_ptr;
             if ( p ) p->out_warning[ 0 ] = '\0';
+            /* dočasný soubor zůstává volajícímu, dokud ho nepřevezme slot */
+            if ( p ) p->out_temp_taken = 0;
             if ( !p || !p->filepath || p->filepath[0] == '\0' )
             {
                 if ( p ) p->out_result = -1;
@@ -6790,7 +7061,12 @@ void dbgapi_emu_dispatch(st_DBGAPI_CMDRQ *rq)
                     st_FDC *fdc = NULL;
                     unsigned drive = 0;
                     dbgapi_media_slot_to_fdc ( p->slot, &fdc, &drive );
-                    fdc_mount_dskfile ( fdc, drive, (char *) p->filepath );
+                    /* keep_cfg (bytes_b64, dočasný soubor): cesta v INI se
+                     * nemění ani při neúspěchu */
+                    if ( p->keep_cfg )
+                        fdc_mount_dskfile_keep_cfg ( fdc, drive, (char *) p->filepath );
+                    else
+                        fdc_mount_dskfile ( fdc, drive, (char *) p->filepath );
                     rc = FDC_TEST_DRIVE_ID_MOUNTED ( fdc, drive ) ? 0 : -3;
                     /* tentýž soubor už drží jiná mechanika: obraz je vložený
                      * s ochranou proti zápisu (fdc.h), klient to dostane v out_warning */
@@ -6829,15 +7105,27 @@ void dbgapi_emu_dispatch(st_DBGAPI_CMDRQ *rq)
                         rc = -12;
                         break;
                     };
-                    if ( !QDISK_TEST_CONNECTED || !QDISK_TEST_TYPE_IMAGE )
+                    if ( p->keep_cfg )
                     {
-                        qdisk_apply_connection ( QDISK_REQ_MZ1F11 );
-                        p->out_qd_switched = 1;
+                        /* bytes_b64 (dočasný soubor): cesta ani ochrana
+                         * se do INI nezapíší (ani přepnutím ze zavaděče
+                         * Unicard), ochrana platí jen pro obraz */
+                        int switched = 0;
+                        rc = qdisk_mount_image_keep_cfg ( p->filepath, p->read_only ? 1 : 0, &switched );
+                        p->out_qd_switched = (uint8_t) switched;
+                    }
+                    else
+                    {
+                        if ( !QDISK_TEST_CONNECTED || !QDISK_TEST_TYPE_IMAGE )
+                        {
+                            qdisk_apply_connection ( QDISK_REQ_MZ1F11 );
+                            p->out_qd_switched = 1;
+                        };
+                        /* Ochrana jako přepínač v menu (uloží se do INI);
+                         * otevření obrazu ji z INI převezme. */
+                        qdisk_set_write_protected ( p->read_only ? 1 : 0 );
+                        rc = qdisk_mount_path ( p->filepath, 0 );
                     };
-                    /* Ochrana jako přepínač v menu (uloží se do INI);
-                     * otevření obrazu ji z INI převezme. */
-                    qdisk_set_write_protected ( p->read_only ? 1 : 0 );
-                    rc = qdisk_mount_path ( p->filepath, 0 );
                     if ( rc == 0 && g_qdisk.filename[ 0 ] == '\0' ) rc = -3;
                     break;
                 };
@@ -6849,9 +7137,28 @@ void dbgapi_emu_dispatch(st_DBGAPI_CMDRQ *rq)
 #if CFG_HWEXT_HAVE_IDE8
                 case DBGAPI_MEDIA_SLOT_IDE8:
                 {
-                    rc = ide8_drive_open_image ( &g_ide8.drive[ 0 ],
-                                                  (char *) p->filepath );
-                    /* ide8 vrací 0 = OK. */
+                    /* Jako výběr obrazu v GUI: cesta se uloží do INI
+                     * (hdd0_filepath), příští start obraz otevře znovu
+                     * (jako disketa, fdc_mount_dskfile()). keep_cfg
+                     * (bytes_b64, dočasný soubor): jen otevřít, hdd0_filepath
+                     * zůstane (jako 2.0.7). Dočasný soubor volajícího
+                     * (filepath_is_temp) IDE8 převezme: drží ho otevřený
+                     * a smaže ho při vysunutí, vložení jiného obrazu,
+                     * odpojení disku a ukončení (ide8_drive_close_image());
+                     * volající ho pak nemaže (out_temp_taken). ide8 vrací
+                     * 0 = OK. */
+                    if ( p->keep_cfg && p->filepath_is_temp )
+                    {
+                        rc = ide8_drive_open_temp_image ( &g_ide8.drive[ 0 ],
+                                                          p->filepath );
+                        if ( rc == 0 ) p->out_temp_taken = 1;
+                    }
+                    else if ( p->keep_cfg )
+                        rc = ide8_drive_open_image ( &g_ide8.drive[ 0 ],
+                                                     (char *) p->filepath );
+                    else
+                        rc = ide8_drive_insert_image ( &g_ide8.drive[ 0 ],
+                                                        p->filepath );
                     break;
                 };
 #else
@@ -7033,7 +7340,10 @@ void dbgapi_emu_dispatch(st_DBGAPI_CMDRQ *rq)
                 IDE8_TEST_MASTER_CONNECTED ? 1 : 0;
             p->slots[ idx ].read_only = 0;
             {
-                const char *fn = ide8_drive_get_filepath ( 0 );
+                /* Otevřený obraz (při přehrávání záznamu vstupů dočasná
+                 * kopie, ne cesta z INI); bez obrazu jako dřív cesta z INI. */
+                const char *fn = ide8_drive_get_image_path ( 0 );
+                if ( !fn ) fn = ide8_drive_get_filepath ( 0 );
                 if ( fn && fn[ 0 ] )
                 {
                     strncpy ( p->slots[ idx ].filepath, fn,
@@ -7058,8 +7368,10 @@ void dbgapi_emu_dispatch(st_DBGAPI_CMDRQ *rq)
              * cfgmodule_get_element_by_name najde element a podle
              * jeho typu naplní out_value (heap-alokovaný g_strdup) a
              * out_type, u číselné vazby na proměnnou i out_live
-             * (dbgapi_settings_live_value()). Caller (MCP dispatch)
-             * uvolňuje out_value a out_live přes g_free. */
+             * (dbgapi_settings_get_fill()). Caller (MCP dispatch)
+             * uvolňuje out_value a out_live přes g_free. Prvek vlastníka
+             * UI se zde nečte: out_result DBGAPI_SETTINGS_UI_OWNED
+             * a out_ui_elm, hodnotu přečte volající na vlákně UI. */
             st_DBGAPI_SETTINGS_PARAM *p =
                 (st_DBGAPI_SETTINGS_PARAM *) rq->data_ptr;
             if ( !p || !p->module || !p->element )
@@ -7070,6 +7382,7 @@ void dbgapi_emu_dispatch(st_DBGAPI_CMDRQ *rq)
             };
             p->out_value = NULL;
             p->out_live = NULL;
+            p->out_ui_elm = NULL;
             p->out_type = DBGAPI_SETTINGS_TYPE_UNKNOWN;
             CFGMOD *mod =
                 cfgroot_get_module_by_name ( g_cfgmain, (char *) p->module );
@@ -7087,67 +7400,19 @@ void dbgapi_emu_dispatch(st_DBGAPI_CMDRQ *rq)
                 rq->success = false;
                 break;
             };
-            p->out_live = dbgapi_settings_live_value ( elm );
-            if ( !p->out_live && bootdev_cfg_is_key ( p->module, p->element ) )
+            if ( elm->owner == CFGOWNER_UI )
             {
-                /* [CMT] run_mzf_device: element drží INI hodnotu, menu mění
-                 * nastavení modulu bootstrap_device (pod jeho zámkem) */
-                char dev[ BOOTDEV_TEXT_MAX ];
-                bootdev_setting_get_text ( dev, sizeof ( dev ) );
-                p->out_live = g_strdup ( dev );
+                /* Prvek UI: hodnotu i navázanou proměnnou mění vlákno UI
+                 * (texty filtrů Events za běhu přes realloc), odtud se
+                 * nečtou. Volající je přečte na vlákně UI
+                 * (dbgapi_settings_get_ui_owned()). Vlastník prvku se po
+                 * registraci nemění, čtení elm->owner je bezpečné. */
+                p->out_ui_elm = elm;
+                p->out_result = DBGAPI_SETTINGS_UI_OWNED;
+                rq->success = false;
+                break;
             };
-            switch ( elm->type )
-            {
-                case CFGENTYPE_UNSIGNED:
-                {
-                    unsigned v = cfgelement_get_unsigned_value ( elm );
-                    p->out_value = g_strdup_printf ( "%u", v );
-                    p->out_type  = DBGAPI_SETTINGS_TYPE_UNSIGNED;
-                    break;
-                };
-                case CFGENTYPE_BOOL:
-                {
-                    int v = cfgelement_get_bool_value ( elm );
-                    p->out_value = g_strdup ( v ? "true" : "false" );
-                    p->out_type  = DBGAPI_SETTINGS_TYPE_BOOL;
-                    break;
-                };
-                case CFGENTYPE_TEXT:
-                {
-                    char *v = cfgelement_get_text_value ( elm );
-                    p->out_value = g_strdup ( v ? v : "" );
-                    p->out_type  = DBGAPI_SETTINGS_TYPE_TEXT;
-                    break;
-                };
-                case CFGENTYPE_KEYWORD:
-                {
-                    char *kw = cfgelement_get_keyword_by_value ( elm );
-                    p->out_value = g_strdup ( kw ? kw : "" );
-                    p->out_type  = DBGAPI_SETTINGS_TYPE_KEYWORD;
-                    break;
-                };
-                case CFGENTYPE_FLOAT:
-                {
-                    float v = cfgelement_get_float_value ( elm );
-                    p->out_value = g_strdup_printf ( "%g", (double) v );
-                    p->out_type  = DBGAPI_SETTINGS_TYPE_FLOAT;
-                    break;
-                };
-                default:
-                    p->out_result = -3;
-                    rq->success = false;
-                    break;
-            };
-            if ( p->out_value )
-            {
-                p->out_result = 0;
-                rq->success = true;
-            }
-            else
-            {
-                g_free ( p->out_live );
-                p->out_live = NULL;
-            };
+            rq->success = dbgapi_settings_get_fill ( p, elm );
             break;
         }
 
@@ -7172,9 +7437,10 @@ void dbgapi_emu_dispatch(st_DBGAPI_CMDRQ *rq)
              * zobrazení (int čtený UI vláknem každý snímek), meze PC
              * trasování (emu vlákno), automatické ukončení nahrávání
              * kazety CMT/rec_autostop_s (unsigned g_cmt.rec_autostop_s,
-             * čte ho emu vlákno na konci snímku). CMTHACK/direct_save má
-             * vlastní větev níže (jako zásah menu: jen ve STOP, ne při
-             * záznamu vstupů, pod device_state_lock()). */
+             * čte ho emu vlákno na konci snímku). CMT/dir_order (KEYWORD,
+             * jinak obecná větev KEYWORD odmítá) a CMTHACK/direct_save mají
+             * vlastní větev níže; CMTHACK/direct_save jako zásah menu (jen
+             * ve STOP, ne při záznamu vstupů, pod device_state_lock()). */
             st_DBGAPI_SETTINGS_PARAM *p =
                 (st_DBGAPI_SETTINGS_PARAM *) rq->data_ptr;
             if ( !p || !p->module || !p->element || !p->new_value )
@@ -7201,6 +7467,16 @@ void dbgapi_emu_dispatch(st_DBGAPI_CMDRQ *rq)
                 rq->success = false;
                 break;
             };
+            if ( elm->owner == CFGOWNER_UI )
+            {
+                /* Prvek UI smí měnit jen vlákno UI (hodnota, navázaná
+                 * proměnná, háček propagate). Whitelist MCP vrstvy žádný
+                 * prvek UI neobsahuje; tady pojistka pro jiné volající. */
+                p->out_result = -5;
+                rq->success = false;
+                break;
+            };
+            cfgmain_audit_access ( "set", false, p->module, p->element );
             /* Sekce jádra devbus [DEVBUS]: politika kolize a model nebuzené
              * sběrnice (klíčová slova), hodnota i do elementu INI. */
             if ( devbus_cfg_is_core_section ( p->module ) )
@@ -7261,6 +7537,30 @@ void dbgapi_emu_dispatch(st_DBGAPI_CMDRQ *rq)
                 };
                 cmthack_direct_save_set ( (unsigned) bv );
                 if ( taken ) device_state_unlock ( );
+                p->out_result = 0;
+                rq->success = true;
+                break;
+            };
+            /* [CMT] dir_order (KEYWORD name | time): pořadí souborů z adresáře
+             * pro --cmt <adresář>. Předchozí = volba v použití (menu mění jen
+             * g_cmt.dir_order, prvek až při uložení INI); nastaví se volba
+             * i prvek, aby settings_get a INI viděly totéž; jiné slovo = -4. */
+            if ( !strcmp ( p->module, "CMT" ) && !strcmp ( p->element, "dir_order" ) )
+            {
+                char *kw = cfgelement_get_keyword_by_int ( elm, g_cmt.dir_order );
+                p->out_value = g_strdup ( kw ? kw : "" );
+                p->out_type  = DBGAPI_SETTINGS_TYPE_KEYWORD;
+                int order;
+                if ( !strcmp ( p->new_value, "name" ) ) order = CMT_DIR_ORDER_NAME;
+                else if ( !strcmp ( p->new_value, "time" ) ) order = CMT_DIR_ORDER_TIME;
+                else
+                {
+                    p->out_result = -4;
+                    rq->success = false;
+                    break;
+                };
+                cmt_dir_order_set ( order );
+                cfgelement_set_keyword_value ( elm, order );
                 p->out_result = 0;
                 rq->success = true;
                 break;
@@ -10127,6 +10427,16 @@ void dbgapi_emu_dispatch(st_DBGAPI_CMDRQ *rq)
             break;
         }
 
+        case DBGAPI_CMD_CFG_COLLECT_CORE:
+        {
+            /* Uložení INI za běhu (dbgapi_ui_cfg_save_runtime()): háčky save
+             * modulů jádra čtou stav zařízení, proto běží zde na vlákně
+             * emulátoru; vlákno UI čeká a soubor pak zapíše samo. */
+            cfgmain_runtime_collect_core ( );
+            rq->success = true;
+            break;
+        }
+
         case DBGAPI_CMD_CMT_TAPE_STEP:
         {
             /* Tlačítka decku Next / Previous (cmt_tape_step_block()) a Rewind
@@ -10874,7 +11184,7 @@ void dbgapi_emu_dispatch(st_DBGAPI_CMDRQ *rq)
 
     /* Záznam vstupů: uložit zásah (`d` za běhu, `p` v pauze) nebo nový
      * vzorek vstupů; při přehrávání označit odchýlení. */
-    if ((g_replay_mode != REPLAY_MODE_OFF) && !rp_refused && !rev_stop)
+    if (rp_gate && !rp_refused && !rev_stop)
     {
         replay_dbg_after(rq, rc_was_paused);
     };

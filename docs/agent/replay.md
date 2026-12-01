@@ -128,16 +128,19 @@ while a long recording to tape runs (edge buffer over 1 MB).
 
 ## Recipe: go back and try another way (rewind)
 
-Checkpoints are on by default: a snapshot in memory every 250 frames,
-the last 60 kept (`checkpoint_interval`, `checkpoint_count` of
-`emu_replay_record_start`; 0 = off). `emu_replay_status().checkpoints`
-shows `count`, `first_frame`, `last_frame`, `bytes`.
+Checkpoints are on by default: the machine state in memory every 50
+frames (`checkpoint_interval` of `emu_replay_record_start`; 0 = off).
+At most `checkpoint_count` (60) of them and `checkpoint_budget_mb` (64 MB)
+are kept: above either limit older checkpoints are thinned out (the 16
+newest stay one interval apart, the gaps grow into the past, the first
+one stays). `emu_replay_status().checkpoints` shows `count`, `short`,
+`first_frame`, `last_frame`, `bytes`, `budget_bytes`.
 
 ```
 emu_replay_record_start(path="try.mzr")
 emu_run(frames=600)              # play on ... a wrong move at about 560
-emu_replay_rewind()              # back to the checkpoint 500, paused there
-emu_replay_rewind()              # once more: 250
+emu_replay_rewind()              # back to the checkpoint 550, paused there
+emu_replay_rewind()              # once more: 500
 emu_replay_rewind(frames=300)    # or: the newest checkpoint >= 300 frames back
 emu_input_send_keys_with_delays(...)   # another way from there
 emu_replay_record_stop()         # the file holds only the final path, rerecord_count = number of rewinds
@@ -239,6 +242,11 @@ emu_replay_goto(trace={"seq": 123456, "at": "before"},
 - Errors: no playback, a target before the start or after the end of
   the replay, a trace record outside the current segment.
 
+Stepping back by single steps (the exact inverse of `emu_step_into`)
+while a replay plays or while debugging without a replay (the background
+history, which recording or playing a replay stops):
+`emulator://docs/time_travel` (`emu_step_back`).
+
 ## Recipe: when did a condition first hold
 
 Go to the start of the interval, then run with a condition-only
@@ -313,4 +321,7 @@ FILE --exit-after-frames N` records a run of the command line. See
 `outcome_frame`, `outcome_message`, `desync_parts`, `rerecord_count`,
 `seeking`, `seek_target`, `goto_active`, `goto_target_t` (the running
 or last `emu_replay_goto`), `checkpoints` (`interval`, `capacity`,
-`count`, `first_frame`, `last_frame`, `bytes`).
+`count`, `short`, `first_frame`, `last_frame`, `bytes`, `budget_bytes`;
+`bytes` counts memory pages shared by several checkpoints once, `short`
+are the checkpoints a step back keeps inside a frame near the position,
+seek and rewind do not use them).

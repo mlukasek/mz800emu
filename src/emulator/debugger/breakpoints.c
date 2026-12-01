@@ -1828,6 +1828,18 @@ int breakpoints_add_auto ( uint16_t addr, const char *name, int parent ) {
 }
 
 
+int breakpoints_pc_conflict_id ( int bpt_id ) {
+    st_BPT *bpt = breakpoints_find_by_id ( bpt_id );
+    if ( !bpt || bpt->enabled ) return 0;
+    if ( bpt->type != BPT_TYPE_PC_EXEC || bpt->addr_match_mode != BP_MATCH_SINGLE ) return 0;
+    int marker = g_bptmap.bpmap[ bpt->addr ];
+    /* Kladná značka = ID uživatelského BP (jako konflikt v bptmap_event_add());
+     * BREAKPOINT_TYPE_NONE a _TEMPORARY jsou záporné a konflikt nejsou. */
+    if ( marker > 0 && marker != bpt_id ) return marker;
+    return 0;
+}
+
+
 bool breakpoints_remove ( int bpt_id ) {
     int idx = breakpoints_find_bpt_index ( bpt_id );
     if ( idx < 0 ) return false;
@@ -3073,6 +3085,8 @@ bool breakpoints_run_action ( const st_BPT *bpt,
 #include "bp_event.h"       /* Vlna 1 mutant event-viewer: g_bp_fire_reason */
 #include "trace/eventlog.h" /* Vlna 1 mutant event-viewer: BP_FIRE fan-out */
 #include "run_control/run_control.h" /* detaily zastavení pro záznam a událost "paused" */
+#include "debugger/timetravel/timetravel.h" /* tichý režim běhu zpět */
+#include "hw-generic/memory/memory.h"       /* memory_read_byte_no_se() */
 
 #ifdef MZ800EMU_CFG_MCP_SERVER_ENABLED
 #include <json-glib/json-glib.h>
@@ -3380,12 +3394,59 @@ void breakpoints_fill_global_ctx ( bp_expr_ctx_t *ctx ) {
 }
 
 
+/**
+ * @brief Tichý průchod breakpointu při běhu zpět (DEBUGGER_BP_SUPPRESS_RECORD).
+ *
+ * Uplatní povolení, skupinu a zónu, podmínku vyhodnotí bez vedlejších
+ * efektů (ctx->no_side_effects, čtení `!` jde cestou bez efektů) a při
+ * splnění ohlásí zásah řízení kroku zpět (timetravel_note_bp_hit()).
+ * Nemění `skip_count`, `hits`, `hit_count` ani proměnné, nevykoná akci,
+ * nepíše do eventlogu, nezastavuje a nic neposílá UI ani MCP. Typy
+ * HW_EVENT a IRQ_SIG se v běhu zpět nevyhodnocují (jejich háčky drží
+ * vlastní stav hran mimo breakpoint).
+ *
+ * Krok zásahu: PC_EXEC, GLOBAL a přístupy uvnitř instrukce (MEM_R, MEM_W,
+ * IORQ_R, IORQ_W) patří k hranici aktuální instrukce (step_count); IRQ
+ * a SP_THRESHOLD se vyhodnocují až po přičtení kroku, patří tedy k hranici
+ * instrukce předchozí (step_count - 1).
+ *
+ * @param bpt Breakpoint.
+ * @param ctx Kontext háčku (dočasně se v něm nastaví no_side_effects).
+ */
+static void breakpoints_enforce_silent ( const st_BPT *bpt, struct bp_expr_ctx_s *ctx ) {
+    if ( bpt->type == BPT_TYPE_HW_EVENT || bpt->type == BPT_TYPE_IRQ_SIG ) return;
+    if ( !bpt->enabled ) return;
+    if ( !breakpoints_is_group_enabled ( bpt->parent ) ) return;
+    if ( bpt->zone != BP_ZONE_CPU_VIEW
+         && ( bpt->type == BPT_TYPE_PC_EXEC || bpt->type == BPT_TYPE_MEM_R || bpt->type == BPT_TYPE_MEM_W ) ) {
+        if ( !bp_zone_is_active_at ( bpt->zone, ctx->Address, bpt->bank_match_mode, bpt->bank_id,
+                                      bpt->bank_id_end, bpt->bank_id_mask ) ) {
+            return;
+        };
+    };
+    const bool saved = ctx->no_side_effects;
+    ctx->no_side_effects = true;
+    const bool fire = breakpoints_eval_condition ( bpt, ctx );
+    ctx->no_side_effects = saved;
+    if ( !fire ) return;
+    const bool after_step = ( bpt->type == BPT_TYPE_IRQ || bpt->type == BPT_TYPE_SP_THRESHOLD );
+    uint8_t before = 0;
+    if ( bpt->type == BPT_TYPE_MEM_W ) before = memory_read_byte_no_se ( (uint16_t) ctx->Address );
+    timetravel_note_bp_hit ( bpt->id, (int) bpt->type, (uint16_t) ctx->Address, before, (uint8_t) ctx->Value,
+                             (uint16_t) ctx->InsnPC, after_step );
+}
+
+
 void breakpoints_enforce ( st_BPT *bpt, struct bp_expr_ctx_s *ctx ) {
     if ( !bpt || !ctx ) return;
 
-    /* 0) Goto přehrávání potlačí uživatelské breakpointy (nezastaví seek,
-     *    akce nepíšou do bplog ani trace); g_debugger.bp_suppress. */
-    if ( g_debugger.bp_suppress ) return;
+    /* 0) Goto přehrávání a dojíždění kroku zpět potlačí uživatelské
+     *    breakpointy (nezastaví seek, akce nepíšou do bplog ani trace);
+     *    běh zpět je vyhodnotí tiše (breakpoints_enforce_silent()). */
+    if ( g_debugger.bp_suppress ) {
+        if ( g_debugger.bp_suppress == DEBUGGER_BP_SUPPRESS_RECORD ) breakpoints_enforce_silent ( bpt, ctx );
+        return;
+    };
 
     /* 1) Effective enable check (BP enabled + skupinová cesta enabled). */
     if ( !bpt->enabled ) return;
@@ -3796,6 +3857,9 @@ void breakpoints_enforce_mem_r ( uint16_t addr, uint8_t value ) {
 
 
 void breakpoints_enforce_mem_w ( uint16_t addr, uint8_t value ) {
+    /* Dotaz last_write (timetravel.h): hlídání zápisu i bez breakpointu
+     * uživatele; v tichém režimu běhu zpět, jinak se nevolá. */
+    if ( g_debugger.bp_suppress == DEBUGGER_BP_SUPPRESS_RECORD ) timetravel_note_write ( addr, value );
     breakpoints_dispatch_addr_list ( BPTMAP_IDX_MEM_W, addr, value,
                                       false, true, false );
 }
@@ -3886,16 +3950,15 @@ void breakpoints_enforce_irq ( uint8_t raised, uint8_t im_mode,
         /* V1.5.A8 + V1.6+ 4.4 - IM 2 vector / ISR filter (sub-filter pod IM 2).
          *
          * V1.6+ 4.4 Match modes: SINGLE / RANGE / MASK pres bp_match16.
-         * Vector page boundary 0xFFFE aplikovan na vector_addr i bpt->im2_vector_addr
-         * pred match testem (= bit 0 ignorovan v SINGLE i RANGE i MASK semantics). */
+         * Adresa záznamu se porovnává celá včetně bitu 0: Z80 bit 0 vektoru
+         * nemaskuje a lichý záznam vznikne z ducha sběrnice (CTC2, /EXINT).
+         * Kdo chce bit 0 ignorovat, použije MASK 0FFFEh. */
         if ( bpt->im2_vector_enabled ) {
             /* Filter explicit vyžaduje IM 2. */
             if ( im_mode != 2 ) continue;
-            uint16_t va = vector_addr & 0xFFFEu;
-            uint16_t vref = bpt->im2_vector_addr & 0xFFFEu;
-            uint16_t vend = bpt->im2_vector_addr_end & 0xFFFEu;
-            if ( !bp_match16 ( bpt->im2_vector_match_mode, va,
-                               vref, vend, bpt->im2_vector_mask ) ) continue;
+            if ( !bp_match16 ( bpt->im2_vector_match_mode, vector_addr,
+                               bpt->im2_vector_addr, bpt->im2_vector_addr_end,
+                               bpt->im2_vector_mask ) ) continue;
         };
         if ( bpt->im2_isr_enabled ) {
             if ( im_mode != 2 ) continue;
@@ -4202,6 +4265,8 @@ void breakpoints_enforce_sp_threshold ( uint16_t old_sp, uint16_t new_sp ) {
  * Storage je interní static, lazy alokace.
  */
 static GHashTable *s_global_edge_state = NULL;
+/** @brief Stínový stav hran GLOBAL pro tichý režim běhu zpět (breakpoints_silent_reset()). */
+static GHashTable *s_global_edge_silent = NULL;
 
 
 /**
@@ -4213,25 +4278,38 @@ static GHashTable *s_global_edge_state = NULL;
  * @return Předchozí výsledek (false = první vyhodnocení nebo BP neexistuje).
  */
 static bool breakpoints_edge_swap ( int bp_id, bool current ) {
-    if ( !s_global_edge_state ) {
-        s_global_edge_state = g_hash_table_new ( g_direct_hash, g_direct_equal );
+    /* Tichý režim běhu zpět má vlastní stav hran: skutečný stav se nemění. */
+    GHashTable **tab = ( g_debugger.bp_suppress == DEBUGGER_BP_SUPPRESS_RECORD ) ? &s_global_edge_silent
+                                                                               : &s_global_edge_state;
+    if ( !*tab ) {
+        *tab = g_hash_table_new ( g_direct_hash, g_direct_equal );
     };
     gpointer key = GINT_TO_POINTER ( bp_id );
-    bool prev = ( g_hash_table_lookup ( s_global_edge_state, key ) != NULL );
+    bool prev = ( g_hash_table_lookup ( *tab, key ) != NULL );
     if ( current ) {
-        g_hash_table_insert ( s_global_edge_state, key, GINT_TO_POINTER ( 1 ) );
+        g_hash_table_insert ( *tab, key, GINT_TO_POINTER ( 1 ) );
     } else {
-        g_hash_table_remove ( s_global_edge_state, key );
+        g_hash_table_remove ( *tab, key );
     };
     return prev;
 }
 
 
-void breakpoints_enforce_global ( void ) {
-    /* Zastavení na čase (run_control_stop_at_arm()) sdílí bránu GLOBAL:
-     * cíl dosažený před instrukcí = pauza, instrukce se nevykoná. */
-    if ( g_debugger.stop_at_active && run_control_stop_at_check ( ) ) return;
+void breakpoints_silent_reset ( void ) {
+    if ( s_global_edge_silent ) g_hash_table_remove_all ( s_global_edge_silent );
+}
 
+
+/** @brief Tichý režim: první vyhodnocení hrany GLOBAL v úseku jen nastaví stav (breakpoints_silent_check_boundary()). */
+static bool s_silent_edge_prime = false;
+
+
+/**
+ * @brief Vyhodnotí seznam breakpointů GLOBAL (bez zastavení na čase).
+ *
+ * Side effects: viz breakpoints_enforce (může pozastavit emulaci).
+ */
+static void breakpoints_enforce_global_list ( void ) {
     GArray *list = bptmap_get_list ( BPTMAP_IDX_GLOBAL );
     if ( !list || list->len == 0 ) return;
 
@@ -4263,8 +4341,11 @@ void breakpoints_enforce_global ( void ) {
              *
              * Pozn: Toto duplicitně vyhodnotí condition (jednou tady, znovu
              * v breakpoints_enforce). V1 = OK, optim do V1.5. */
+            ctx.no_side_effects = ( g_debugger.bp_suppress == DEBUGGER_BP_SUPPRESS_RECORD );
             bool current = breakpoints_eval_condition ( bpt, &ctx );
+            ctx.no_side_effects = false;
             bool prev = breakpoints_edge_swap ( bpt->id, current );
+            if ( s_silent_edge_prime ) continue; /* tichý začátek úseku: jen stav hrany */
             if ( !( current && !prev ) ) continue; /* žádný edge */
         };
 
@@ -4274,6 +4355,27 @@ void breakpoints_enforce_global ( void ) {
     };
 
     if ( heap ) g_free ( heap );
+}
+
+
+void breakpoints_enforce_global ( void ) {
+    /* Zastavení na čase (run_control_stop_at_arm()) sdílí bránu GLOBAL:
+     * cíl dosažený před instrukcí = pauza, instrukce se nevykoná. */
+    if ( g_debugger.stop_at_active && run_control_stop_at_check ( ) ) return;
+    breakpoints_enforce_global_list ( );
+}
+
+
+void breakpoints_silent_check_boundary ( uint16_t pc ) {
+    if ( g_debugger.bp_suppress != DEBUGGER_BP_SUPPRESS_RECORD ) return;
+    int marker = g_bptmap.bpmap[pc];
+    if ( marker > 0 ) breakpoints_enforce_pc_exec_user ( marker, pc );
+    if ( g_bptmap.per_type_active[ BPTMAP_IDX_PC_EXEC_NONSINGLE ] ) breakpoints_enforce_pc_exec_nonsingle ( pc );
+    if ( g_bptmap.per_type_active[ BPTMAP_IDX_GLOBAL ] ) {
+        s_silent_edge_prime = true;
+        breakpoints_enforce_global_list ( );
+        s_silent_edge_prime = false;
+    };
 }
 
 

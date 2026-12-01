@@ -11,6 +11,7 @@
  * palety výstupu se převádějí na RGBA podle neměnné palety z popisu výstupu.
  */
 
+#include "ui-imgui/uikit/ui_scale.h"
 #include <stdint.h>
 #include <string.h>
 
@@ -182,9 +183,9 @@ static void kp80_ui_windows(void)
     const st_DEVBUS_VOUT_DESC *d = devbus_vout_desc(o);
     float aspect = ((float) d->width * d->pixel_aspect) / (float) d->height;
 
-    ImGui::SetNextWindowSize(ImVec2(680.0f, 560.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ui_px2(389.0f, 320.0f), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin(_L("K&P 80 Column Monitor###KP80Monitor"), &s_show,
-                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoCollapse)) {
         ImGui::End();
         return;
     }
@@ -224,6 +225,7 @@ void kp80_ui_init(void)
 
     CFGMOD *cmod = cfgroot_register_new_module(g_cfgmain, (char *) "KP80_UI");
     if (cmod) {
+        cfgmodule_set_registration_owner(cmod, CFGOWNER_UI); /* sekce UI: háčky volá jen vlákno UI */
         CFGELM *elm = cfgmodule_register_new_element(cmod, (char *) "window", CFGENTYPE_BOOL, 0);
         cfgelement_set_propagate_cb(elm, kp80_ui_cfg_propagate, NULL);
         cfgelement_set_save_cb(elm, kp80_ui_cfg_save, NULL);

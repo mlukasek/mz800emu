@@ -94,6 +94,8 @@ dokumentu [Resources overview](resources-overview.md).
 | `emu_replay_seek` | ano (nahradí stav emulátoru) | Skok přehrávání na snímek (zpět přes checkpoint nebo od začátku, dopředu v MAX SPEED) |
 | `emu_replay_goto` | ano (nahradí stav emulátoru) | Stav stroje v libovolném čase přehrávaného záznamu (čas, snímek a takt, nebo záznam trace cputrack), výstup jako `emu_state_observe` |
 | `emu_replay_status` | ne | Stav záznamu / přehrávání a výsledek posledního |
+| `emu_step_back` | ano (nahradí stav emulátoru) | Krok zpět o N kroků při přehrávání záznamu: přesná inverze `emu_step_into` |
+| `emu_history_info` | ne | Kde je stroj v historii pro krok zpět (číslo kroku, začátek historie, dostupnost) |
 | `emu_screenshot_save_to_file` | ano (vytvoří / přepíše soubor) | PNG obrazovky do souboru: oblast (full / canvas), měřítko (framebuffer / nativní body / okno 1-4), ořez |
 | `emu_screenshot_series_start` | ano (vytváří soubory) | Série snímků: PNG každého změněného emulovaného snímku (oblast, měřítko, ořez, only_changed, frames, max_files) |
 | `emu_screenshot_series_stop` | ne | Ukončí sérii snímků, standardně počká na zápis všech snímků |
@@ -263,6 +265,23 @@ v RAM regionu (ne ROM, CG-ROM, prohibited, unmapped). Pokud ne, tool
 vrátí chybu `MEM_WRITE region check failed`. Pro explicit fault
 injection (= zápis do regionů mimo RAM) je `emu_mem_write_force`.
 
+## Čísla v argumentech a výsledcích
+
+Celočíselné argumenty všech nástrojů (i celočíselná pole ve `values`
+u `emu_bp_create_with_init` a `emu_bp_update`) přijmou číslo v JSON jako
+dosud, nebo řetězec: desítkově `"63027"`, šestnáctkově `"0xF633"`,
+`"F633h"`, `"0F633h"`, `"$F633"`, `"#F633"`, `"&HF633"`, dvojkově
+`"0b1010"`, `"1010b"`, `"%1010"`, osmičkově `"0o17"`, `"17q"`, `"17o"`.
+Bez předpony a přípony je zápis desítkový (`"F633"` je chyba). Neplatný
+zápis nástroj odmítne chybou validace, která ho jmenuje, a k emulátoru
+nic nepošle. Převod dělá `mcp_server.py`; JSONL protokol emulátoru dál
+bere jen čísla.
+
+Výsledky nesou vedle přirozeně šestnáctkových čísel (adresy, PC, SP
+a registry, porty, hodnoty, masky, registry čipů) pole `<klíč>_hex`
+ve tvaru `0xF633`, i ve vnořených objektech; desítkové pole zůstává.
+Podrobně: `emulator://docs/numbers`.
+
 ## Návratová konvence při chybě
 
 Při selhání backendu vrací každý tool objekt s polem `error`
@@ -361,11 +380,19 @@ v emulovaném čase, nejvýš jeden z:
 - `deadline_ms` (int, 1..86400000) - zastav po N ms emulovaného času
 - `deadline_ticks` (int) - zastav po N taktech GDG
 
-Deadline je deterministický (emulovaný čas, ne čas hostitele); `ms`
-a `ticks` zastaví v prvním bodě událostí emulace na nebo za deadlinem,
-méně než snímek pozdě. Zastavení má důvod `"deadline"`, odpověď nese
-`deadline_ticks`. Deadline platí do nejbližší pauzy a přežije reset
-stroje během běhu. Na konec běhu se čeká přes `emu_wait_stop`.
+Deadline je deterministický (emulovaný čas, ne čas hostitele).
+`frames` zastaví po dosažení N-té hranice snímku: doběhne instrukce, během
+níž snímek skončil, a emulátor stojí před další (stejně jako `emu_run`
+s `frames`). `ms` a `ticks` se kontrolují jen v bodech událostí emulace
+(běžně několik za řádek) a zastaví v první kontrole na nebo za deadlinem.
+Procesor, který neustále čeká u VRAM, nemusí do konce snímku žádný takový
+bod nechat; zastavení pak přijde až po instrukci, během níž tento snímek
+skončil, tedy i víc než snímek pozdě (změřeno na MZ-1500 při čekání u roviny
+PCG: asi o 50 us přes celý snímek, podle počáteční fáze například o 719
+nebo 723 taktů GDG; není to zaručené maximum). Přesný okamžik dá
+`emu_run_until_tstate` s `target_ticks`. Zastavení má důvod `"deadline"`,
+odpověď nese `deadline_ticks`. Deadline platí do nejbližší pauzy a přežije
+reset stroje během běhu. Na konec běhu se čeká přes `emu_wait_stop`.
 
 ### `emu_wait_stop`
 
@@ -409,7 +436,8 @@ Pokud `frames` přesáhne limit, tool vrátí chybu.
 **Blokující sémantika:** Tool se vrátí až po skončení N framů, ne hned po
 unpause. Emulátor se zastaví SÁM deterministicky přesně na N-té frame
 hranici (emu-side frame-bounded stop), ne asynchronní pauzou z dispatch
-vlákna. Běh stejného počtu framů ze stejného stavu je proto bitově
+vlákna: doběhne instrukce, během níž N-tý snímek skončil, a emulátor stojí
+před další. Běh stejného počtu framů ze stejného stavu je proto bitově
 reprodukovatelný - důležité při trasování časově citlivých programů.
 Pro PAL frame=50 Hz znamená `emu_run(frames=100)` cca 2 s blokování,
 pro NTSC (60 Hz) cca 1.67 s. Když běh dřív zastaví breakpoint nebo pauza,
@@ -585,8 +613,10 @@ Přidá breakpoint. Ve výchozím stavu execution BP (= pause při dosažení
 PC = address), ale umí i typed (memory / I/O) BP a podmínku.
 Argumenty:
 
-- `address` (int, 0..0xFFFF) - adresa BP (PC pro exec; sledovaná
-  adresa / port pro typed)
+- `addr` (int, 0..0xFFFF) - adresa BP (PC pro exec; sledovaná
+  adresa / port pro typed). Argumenty MCP jsou čísla v JSON, hex adresu
+  je tedy nutné převést do desítkové soustavy (0xF633 = 63027); chybný
+  převod ukáže hned `addr_hex` v odpovědi (62515 je 0xF433, ne 0xF633).
 - `type` (string, volitelný, default `"exec"`) - typ BP: `"exec"`
   (execution), `"memr"` (čtení paměti), `"memw"` (zápis do paměti),
   `"ior"` (I/O IN), `"iow"` (I/O OUT)
@@ -596,7 +626,14 @@ Argumenty:
 Prostý exec BP bez podmínky jde lehkou cestou. Typed BP nebo BP
 s podmínkou se transparentně vytvoří přes `emu_bp_create_with_init`
 (= jednotná cesta pro typed breakpointy) - není potřeba volat
-create ručně. Vrací handle (ID) breakpointu.
+create ručně.
+
+Odpověď: `{"id", "addr", "addr_hex", "enabled", "conflict_id"}`.
+Adresu smí držet jen jeden zapnutý exec breakpoint. Druhý na téže adrese
+se přesto vytvoří, ale vypnutý: odpověď pak má `enabled: false`,
+`conflict_id` (breakpoint, který adresu drží) a `warning`. Typed
+breakpointy (memr/memw/ior/iow) toto omezení nemají. Typed BP a BP
+s podmínkou vrací odpověď `emu_bp_create_with_init`.
 
 ### `emu_bp_list`
 
@@ -605,6 +642,7 @@ Vrátí seznam aktuálních breakpointů. Návrat:
 
 - `id` (int) - handle breakpointu
 - `addr` (int) - adresa
+- `addr_hex` (string) - `addr` ve tvaru `0xF633`
 - `addr_end` (int) - horní mez rozsahu adres (včetně); platí jen pro
   `addr_match_mode` `RANGE`
 - `addr_match_mode` (string) - `SINGLE` (jen `addr`), `RANGE`
@@ -696,8 +734,8 @@ permanentní BP). Argumenty:
   nejvýš jeden) - zastaví běh v emulovaném čase, když `addr` nedosáhne
   (důvod `"deadline"`), viz `emu_resume`
 
-Odpověď `{"addr", "max_cycles", "running": true, "run_seq"}` (plus
-`deadline_ticks`); na zastavení se čeká přes `emu_wait_stop(run_seq)`.
+Odpověď `{"addr", "addr_hex", "max_cycles", "running": true, "run_seq"}`
+(plus `deadline_ticks`); na zastavení se čeká přes `emu_wait_stop(run_seq)`.
 
 Vyžaduje pause stav. Na běžícím emulátoru vrátí chybu
 `Emulator is running: run_until_addr needs a paused emulator ...`
@@ -1270,7 +1308,7 @@ Sloupce (vždy v tomto pořadí, `columns` v odpovědi):
 | `eventlog` | `seq`, `t`, `frame`, `pos`, `cat`, `sub`, `pc`, `text` |
 | `audio_psg_writes` | `seq`, `t`, `time_us`, `frame`, `psg`, `byte`, `ch`, `reg`, `value`, `hz`, `note` |
 | `audio_levels` | `seq`, `t`, `time_us`, `frame`, `channel`, `level` |
-| `audio_frames` | `seq`, `t`, `time_us`, `len_ticks`, `edges`, `on_pct`, `rms_level`, `max_level`, `ref_rms`, `ref_peak`, `sdl_rms`, `sdl_peak`, `sdl_blocks` |
+| `audio_frames` | `seq`, `t`, `time_us`, `len_ticks`, `edges`, `on_pct`, `rms_level`, `max_level`, `ref_rms`, `ref_peak`, `sdl_rms`, `sdl_peak`, `sdl_blocks` (výchozí); na požádání `ref_first`, `sdl_first` |
 | `ramlog` | `seq`, `t`, `frame`, `pc`, `sym`, `addr`, `space`, `offset`, `plane`, `old`, `new`, `src`, `flags`, `count`, `tin` |
 | `bplog` | `seq`, `t`, `frame`, `insn_pc`, `sym`, `pc`, `bp`, `name`, `kind`, `text`, `flags` |
 
@@ -1282,9 +1320,14 @@ záznam přijetí přerušení ukazuje `INT ACK`. `kind` u cputrack je `insn`,
 jinak volání selže. Řádek `sync` (`asm` `SYNC start`, `SYNC pc_range`,
 `SYNC write`) nese stav CPU na začátku záznamu, při návratu do rozsahu
 filtru PC a po změně mimo instrukci; čas nezabírá. `audio_*`: `t` absolutně,
-`time_us` od začátku zachycení; `hz` / `note` jen u nového děliče tónu;
+`time_us` od začátku zachycení ve skutečném čase podle krystalu; `hz` / `note`
+(také podle krystalu) jen u nového děliče tónu;
 pole `audio_frames` jsou v pořadí `channels` z `emu_audio_capture_status`,
-`ref_*` / `sdl_*` jsou [L, R] int16 (bez zachycení null).
+`ref_rms`, `ref_peak`, `sdl_rms`, `sdl_peak` jsou [L, R] int16 (bez zachycení null);
+`ref_first` / `sdl_first` je index prvního vzorku snímku v PCM reference / zvukového
+výstupu (= `from_sample` okna `emu_audio_capture_pcm` po snímcích; bez proudu null);
+oba sloupce jsou jen na vyžádání v `columns` (výchozí řádek má 13 sloupců jako
+vydaná verze).
 
 Odpověď nese `segment`, `first_seq`, `next_seq`, `live`, `truncated`,
 `lost`, `gap` (ring Event Vieweru: `{from_seq, to_seq}`, když kurzor
@@ -1494,12 +1537,15 @@ snímku, který se liší.
 Argumenty: `path` (string, povinný), `hash_interval` (int 1..100000,
 výchozí 50 snímků), `description` (string, volitelný),
 `checkpoint_interval` (int 0..100000 snímků, 0 = bez checkpointů,
-výchozí ze sekce `[REPLAY]` INI: 250), `checkpoint_count` (int 1..1000,
-výchozí z INI: 60). Když emulace běží, pozastaví se na nejbližší hranici
+výchozí ze sekce `[REPLAY]` INI: 50), `checkpoint_count` (int 1..1000,
+výchozí z INI: 60), `checkpoint_budget_mb` (int 1..4096, výchozí z INI:
+64). Když emulace běží, pozastaví se na nejbližší hranici
 snímku, záznam začne a emulace běží dál; v pauze zůstane v pauze.
 
-Každých `checkpoint_interval` snímků vznikne checkpoint (snapshot
-v paměti, desítky kB), drží se posledních `checkpoint_count`; viz
+Každých `checkpoint_interval` snímků vznikne checkpoint (stav stroje
+v paměti; nezměněné části paměti sdílí s předchozím). Nad
+`checkpoint_count` kusů nebo `checkpoint_budget_mb` se starší ředí
+(16 nejnovějších zůstává po jednom intervalu, první zůstává); viz
 `emu_replay_rewind`.
 
 Během záznamu se klávesnice z GUI převezme na nejbližší hranici snímku.
@@ -1543,8 +1589,9 @@ soubor), nebo chybu (`no recording is running`, chyba zápisu).
 ### `emu_replay_play` (sensitive - nahradí stav emulátoru)
 
 Argumenty: `path` (string, povinný), `pause_after_load` (bool, výchozí
-false), `checkpoint_interval` a `checkpoint_count` (jako u
-`emu_replay_record_start`; checkpointy přehrávání zrychlí seek zpět).
+false), `checkpoint_interval`, `checkpoint_count` a `checkpoint_budget_mb`
+(jako u `emu_replay_record_start`; checkpointy přehrávání zrychlí seek
+zpět a krok zpět).
 Načte startovní snapshot a přehraje zaznamenané vstupy;
 `pause_after_load: true` po načtení zůstane v pauze (nastavit
 breakpointy, pak `emu_resume`). Živý vstup (klávesnice GUI, virtuální
@@ -1637,9 +1684,116 @@ Odpověď: `{"done", "reached", "stopped_by", "target_t", "t", "exact",
 "after_int_ack", "seek_from": "checkpoint" | "restart" | "none",
 "seek_from_frame", "checkpoint_saved", "replay_frame", "run_seq",
 "observe": {...}, "trace_check": {"match", "mismatch"}}`. Chyby: mimo
-přehrávání (`goto works only during playback`), čas před startem nebo za
+přehrávání a historii kroku zpět (`goto works only during playback or on the step-back history`), čas před startem nebo za
 koncem záznamu, záznam mimo aktuální segment trace, segment bez času
-(filtr PC).
+(filtr PC). Na historii kroku zpět (bez přehrávání) jen `t` v rozsahu
+`begin_t` až `end_t` z `emu_history_info`; postup v
+`emulator://docs/time_travel`.
+
+### `emu_step_back` (sensitive - nahradí stav emulátoru)
+
+Krok zpět při ladění (historie na pozadí) nebo při přehrávání záznamu:
+vrátí posledních `count` kroků
+(1..1000000, výchozí 1). Krok je to, co udělá `emu_step_into` (jedna
+instrukce, jedna iterace blokové instrukce, 4 T v HALT, s přerušením
+přijatým hned za ní); N kroků vpřed a N zpět skončí ve stejném stavu.
+Emulátor načte nejbližší checkpoint před cílem a dojede na cíl v MAX SPEED
+s potlačenými uživatelskými breakpointy (důvod pauzy `step_back`). Jen
+v pauze. `mode`: `into` (výchozí), `over` (zrcadlo `emu_step_over`: za
+návratem na volání, za DJNZ nebo blokovou instrukcí na první provedení
+řady, jinak krok zpět) nebo `out` (na volání aktuální rutiny); `over`
+a `out` hledají v historii nejvýš `max_frames` snímků (výchozí 500), pak
+`fallback_step` (over) nebo `tt_timeout` (out, stroj zůstane). Příznaky
+navíc `over_call`, `skipped_interrupt`, `series`, `plain_step`,
+`fallback_step`; `cost` navíc `passes` a `frames_scanned`. `timeout_ms` (1..20000, výchozí 5000):
+když přistání nepřijde včas, `done: false`, pak `emu_wait_stop`.
+
+Odpověď: `stop_reason` (`step_back`, `history_begin` = začátek historie
+nebo žádná historie, `interrupted`, `diverged`), `history_reason`
+(`disabled`, `freeze`, `plotter`, `waiting`, `mzr`, `no_history`,
+`deviated`, `start`), `moved`, `steps_done`, `flags`
+(`int_ack`), `cost` (`replayed_steps`, `elapsed_ms`, `short_checkpoint` =
+cestou vznikl krátký checkpoint u cíle, další kroky zpět jsou rychlé),
+`position` (`step`, `t`, `frame`, `frame_ticks`),
+`pc`, `history`. Postupy: `emulator://docs/time_travel`.
+
+### `emu_run_back_to`
+
+Zpětný Run to Cursor: přistane na poslední hranici s PC == `addr` před
+aktuálním bodem (historie na pozadí nebo přehrávaný záznam). `addr`
+(povinný), `max_frames` (mez hledání ve snímcích osy, 1..100000, výchozí
+500), `timeout_ms`. Když adresu do meze nenajde, stroj zůstane
+(`tt_timeout`, na začátku historie `history_begin`). Odpověď jako
+`emu_step_back` (`mode` `to_addr`).
+
+### `emu_reverse_continue`
+
+Běh zpět k poslednímu zásahu povoleného breakpointu před aktuálním bodem
+(historie na pozadí nebo přehrávaný záznam). Breakpointy se vyhodnocují
+tiše (bez akcí, beze změny `hits`, `skip_count`, `hit_count`, hran
+a proměnných; `skip_count` a `hit_count` se neuplatňují; HW_EVENT a IRQ_SIG
+se ignorují), zásah ve výchozím bodě se nepočítá. `max_frames` (výchozí
+3000), `timeout_ms`. Odpověď jako `emu_step_back` (`mode` `reverse`)
+a navíc `reverse`, `found`, `hit` (`bp_id`, `type`, `addr`, `pc`,
+`value_before`, `value_after`, `step`, `t`, `frame`), `complete`,
+`searched`; `stop_reason` `breakpoint`, bez zásahu `tt_timeout` (stroj
+zůstane) nebo `history_begin` (stroj na začátku osy).
+
+### `emu_last_write`
+
+Kdo a kdy naposledy zapsal do `addr` .. `addr + len - 1` (zápisy CPU podle
+CPU adresy). Bez `seek` stav stroje nemění: odpověď z ramlogu (`source`
+`ramlog`, když běží, nic neodmítl a filtr pokrývá rozsah), jinak průchod
+historií s návratem (`source` `scan`). `only_changes`, `before_step`,
+`seek` (přistát před zapisující instrukcí), `source` (`auto`, `scan`),
+`max_frames` (výchozí 3000), `timeout_ms`. Odpověď `found`, `hit`
+(`addr`, `pc`, `value_before`, `value_after`, `step` jen průchodem, `t`,
+`frame`), `source`, `complete`, `searched` a pole `emu_step_back`.
+
+### `emu_history_bookmark`
+
+Záložky poloh na ose historie: `action` `set` (pojmenuje aktuální
+polohu, stejné jméno přepíše starou), `list`, `delete`, `goto` (přistane
+na kroku záložky i dopředu v minulosti a přes měkké hranice; odpověď jako
+`emu_step_back`, `mode` `goto`); `name` 1 až 31 znaků. Záložka drží jen
+krok a osu: řez, který osu zahodí, ji zneplatní (`valid` false). Odpověď
+`bookmarks` (`name`, `step`, `t`, `valid`), `back_depth`.
+
+### `emu_history_back`
+
+Návrat na polohu před posledním příkazem, který stroj pohnul v čase
+(krok zpět, zpětné hledání, `emu_reverse_continue`, `emu_last_write`
+se `seek`, `goto` záložky; zásobník nejvýš 32 poloh, neplatné se
+přeskočí). Odpověď jako `emu_step_back` (`mode` `back`); prázdný
+zásobník `stop_reason` `no_previous`.
+
+### `emu_history_info`
+
+Kde je stroj v historii, kterou používá `emu_step_back`: `position`
+(číslo kroku `step`, čas `t`, `frame`, `frame_ticks`), `pc`, `history`
+(`source` `mzr_play`, `history` nebo `none`, `available`, `reason`,
+`begin_step`, `begin_t`, `frame`, `end_frame`, `checkpoints`, `busy`; pro
+historii na pozadí `setting`, `mcp_enabled`, `active`, `past`, `at_end`,
+`begin_reason` = proč začala (`start` nebo důvod řezu), `end_step`,
+`end_t`, `end_frame_history`, `off_reason`, `interval`, `bytes`,
+`budget_bytes`, `short`, `events`, `cuts`, `crossings`, `axis_index`,
+`axes` = řetěz os rozdělený zápisy v pauze, každá s `begin_step`,
+`end_step`, `begin_reason`, `boundary_after`, `current`). Řezy, měkké
+hranice a poloha v minulosti: `emulator://docs/time_travel`.
+
+### `emu_history_config`
+
+Historie kroku zpět na pozadí: `enabled` (true = běží i bez aktivního
+debuggeru pro tohoto klienta MCP, false = jen podle INI `[REPLAY]
+history`), `budget_mb` (1..4096), `interval` (1..100000 snímků),
+`truncate_here` (true = v minulosti převzít řízení: historie za tímto
+bodem se zahodí a pokračuje se živě; jen v pauze). Odpověď jako
+`emu_history_info`, chyba nic nezmění.
+
+Příkazy, které mění stav stroje, se v minulosti historie (po kroku zpět)
+odmítnou, pokud nenesou `on_history_change: "truncate"` (nástroje
+s `expected_state_rev` mají tento parametr také); s ním se provedou
+a historie za tímto bodem se zahodí.
 
 ### `emu_replay_status`
 
@@ -1650,7 +1804,10 @@ Bez argumentů. Vrací `{"mode": "off" | "recording" | "playing",
 "outcome_frame", "outcome_message", "desync_parts": [...],
 "rerecord_count", "seeking", "seek_target", "goto_active",
 "goto_target_t", "checkpoints": {"interval", "capacity", "count",
-"first_frame", "last_frame", "bytes"}}`. Členy
+"short", "first_frame", "last_frame", "bytes", "budget_bytes"}}`.
+`bytes` je paměť všech checkpointů (sdílené části jednou),
+`budget_bytes` její strop (0 = bez stropu), `short` počet krátkých
+checkpointů kroku zpět (uprostřed snímku, seek a rewind je nepoužívají). Členy
 `outcome*` popisují poslední skončený záznam nebo přehrávání;
 `first_frame` a `last_frame` jsou jen při `count` > 0.
 
@@ -2018,11 +2175,12 @@ i v GUI (Tools -> Audio Capture, `Alt + Q`) a v příkazové řádce
 | `psg_writes.csv` | `ticks,time_us,frame,psg,byte,channel,reg,value` - každý zápis do PSG s dekódováním |
 | `reference.wav` | zvuk vyrenderovaný přesně v emulovaném čase (renderer video záznamu) |
 | `sdl.wav` | zvuk ze zvukové výstupní cesty emulátoru - to, co slyší uživatel |
-| `capture.json` | platforma, `gdg_clk_hz`, `frames_per_sec`, názvy kanálů, počty, důvod konce, absolutní časy `origin_ticks`, `end_ticks`, `last_event_ticks` a hodiny platformy `clocks` (zapisuje se na konci, viz audio-capture.md) |
+| `capture.json` | platforma, `gdg_clk_hz`, `frames_per_sec` (jmenovitě), `real_clk_hz`, `frames_per_sec_real` (podle krystalu), názvy kanálů, počty, důvod konce, absolutní časy `origin_ticks`, `end_ticks`, `last_event_ticks` a hodiny platformy `clocks` (zapisuje se na konci, viz audio-capture.md) |
 
-- `ticks` jsou takty GDG od začátku zachycení (`gdg_clk_hz` v
-  capture.json), `time_us` totéž v mikrosekundách, `frame` zvukový snímek
-  (= snímek obrazu, 20 ms PAL / 16,7 ms NTSC) od začátku.
+- `ticks` jsou takty GDG od začátku zachycení, `time_us` totéž ve
+  skutečných mikrosekundách (děleno `real_clk_hz` v capture.json), `frame`
+  zvukový snímek (= snímek obrazu, 19,985 ms PAL / 16,688 ms NTSC, 881,36 /
+  735,95 vzorku WAV) od začátku.
 - Kanály: `ctc0` (reproduktor řízený CTC0 a PIO, úroveň 0 nebo 15; 31 při
   CTC0 v režimu 3 s děličem 2 a PC0 = 1),
   `psg0_0`..`psg0_3` a na MZ-1500 nebo MZ-800 s druhým PSG
@@ -2099,7 +2257,9 @@ Souhrn paměti zachycení, několik kB textu. Argumenty (volitelné):
 200), `lag_frames` (-1 = najít zpoždění zvukového výstupu)
 a `max_lag_frames` (výchozí 8). Vrací:
 
-- `frames` [od, do], `frames_available`, `fps`, `platform`, `stereo`;
+- `frames` [od, do], `frames_available`, `fps` (jmenovitě), `fps_real`
+  a `real_clk_hz` (podle krystalu; Hz, us a sekundy souhrnu se počítají z něj),
+  `platform`, `stereo`;
 - `sound_spans` / `silent_spans` ([[od, do]], nejvýš po 50, `*_total` =
   všechny) - ticho = RMS reference pod `silence_rms`;
 - `channels` - po kanálech `active_frames`, `edges`, `max_level`,
@@ -2111,11 +2271,77 @@ a `max_lag_frames` (výchozí 8). Vrací:
 - `ctc0` - reproduktor: `edges`, `edge_interval_hist_us` [[koš_od_us,
   počet]], `likely` (`tone`, `pcm`, `irregular`, `silent`) - odhad
   heuristikou, pravidlo je v `likely_rule`;
-- `ref_vs_sdl` (potřebuje `pcm` s `reference` i `sdl`) - `lag_samples`,
-  `lag_frames`, `lag_ambiguous` (v porovnaném úseku jen ustálený tón,
-  zpoždění nejde určit), `diff_rms`, `diff_max` (-1..1, mono),
-  `reference_rms`, `worst_frames` [[snímek, diff_rms]], `sdl_missing_blocks`;
-  porovnají se nejvýš 2 s.
+- `ref_vs_sdl` (potřebuje `pcm` s `reference` i `sdl`) - `status` (`ok`,
+  `no_overlap` nebo `not_comparable`; bez čísel má objekt vždy `error`
+  a `reason`, jako vydaná verze, která `status` neměla), `window`
+  [od, do) = okno zvolených snímků v indexech vzorků reference z uložených
+  hranic snímků, tedy stejné jako `frame_range.samples_requested`
+  u `emu_audio_capture_pcm` s `frame_from` (okna sousedních rozsahů
+  navazují; při `not_comparable` chybí), při `ok`
+  `lag_samples` (hledané zpoždění je ODHAD: `lag_ambiguous` false znamená
+  jen, že hledání nenašlo rovnocenného konkurenta, ne důkaz nejlepšího
+  zarovnání; o regresi rozhodujte s pevným `lag_frames`; úsek do 2048 dvojic
+  při výchozím rozsahu se hledá přesně přes všechna zpoždění, delší přes
+  obálku, kde může zarovnání mimo hrubou mřížku uniknout),
+  `lag_frames`, `lag_ambiguous` (zpoždění z dat určit nejde,
+  `lag_samples` je jen první z rovnocenných: v porovnaném úseku jen
+  ustálený tón, ticho nebo stálá úroveň, i v krátkém úseku, nebo jiné
+  zpoždění sedí v toleranci stejně dobře, např. tón v úseku pod 256 vzorků
+  po každé periodě nebo dvě přesné kopie blízko sebe, nebo krátký úsek
+  zarovnání nevysvětlí; zkouší se jen zpoždění s aspoň polovinou největšího
+  překryvu; heuristika emulátoru, mění jen příznak, ne zpoždění ani čísla;
+  pravidla a meze jsou v `emulator://docs/audio_capture_read`),
+  `from_sample` a `compared_samples`
+  (první porovnaný index reference a počet dvojic), `sdl_from_sample`
+  (první porovnaný index zvukového výstupu), `diff_rms`, `diff_max`
+  (-1..1, mono), `reference_rms`, `worst_frames` [[snímek, diff_rms]]
+  (nejvýš 5 snímků s největším rozdílem, dvojice jako ve vydané verzi;
+  každý snímek se hodnotí z části, která se porovnala, i když začíná před
+  `from_sample`), `worst_frames_detail` (tytéž snímky v témž pořadí jako
+  objekty `{frame, diff_rms, compared_samples}`, `compared_samples` = počet
+  porovnaných dvojic snímku, u částečného méně než délka snímku); vždy
+  `sdl_missing_blocks`; porovnají se nejvýš 2 s. Porovnávají se jen dvojice
+  (vzorek reference i, vzorek výstupu i + zpoždění), které obě paměti PCM
+  v okně ještě drží; s pevným `lag_frames` při tomto zpoždění, při
+  hledání zpoždění od prvního indexu drženého v obou proudech (zpoždění 0).
+  Když jeden proud vzorky okna už nedrží (paměť PCM je přepsala), je
+  výsledek `no_overlap` a `reason` řekne který, nikdy číslo ze vzorků mimo
+  okno. Na nejstarším okraji paměti může reference ještě držet konec okna,
+  výstup ale už jen indexy za ním (zvuk téhož okamžiku je ve výstupu až po
+  zpoždění): hledání pak nemá společný počátek, výsledek je `no_overlap`
+  s vlastním `reason` ("no start for the delay search"),
+  `fixed_lag_min_samples` (nejmenší zpoždění s aspoň jednou dvojicí)
+  a `fixed_lag_min_frames` (nejmenší pevný `lag_frames` 1-60 s dvojicemi,
+  jinak null; zaručeně funguje jen tato hodnota, větší už může přesáhnout
+  držený výstup). Zpoždění se tu záměrně neodhaduje (zachovaná část je
+  kratší než zpoždění výstupu); porovnat ji jde s pevným `lag_frames`.
+  `not_comparable`: snímek
+  úseku nebo snímek před ním běžel vlastní rychlostí (délka nebo začátek
+  snímku jinde než jmenovitě o víc než 1/1000 snímku); reference má na
+  snímek vzorky jeho emulovaného času, zvukový výstup jeden blok, jedno
+  okno by tedy porovnávalo jiná místa - místo čísel `error`, `reason`,
+  `frames_off_nominal`, `nominal_frame_ticks`, `sdl_minus_ref_samples`.
+  Totéž pravidlo délky platí i pro snímky za oknem, kam sahá pevný
+  `lag_frames` nebo které může prohledat hledání zpoždění (celý rozsah
+  `max_lag_frames`, ne jen nalezené zpoždění): snímek s vlastní rychlostí
+  tam dá `not_comparable` se stejným `error`, s `reason`,
+  `frames_off_nominal` (snímky dosahu mimo jmenovitou délku),
+  `first_off_nominal_frame`, `nominal_frame_ticks`, `sdl_minus_ref_samples`
+  a `sdl_missing_blocks`, bez čísel a bez `window`. Porovnat jde s menším
+  `max_lag_frames` nebo s pevným `lag_frames`, jehož dosah končí před
+  `first_off_nominal_frame`; změna rychlosti za dosahem výsledek
+  neovlivní. Vzorky výstupu za posledním uloženým snímkem (otevřený snímek
+  živého zachycení, zbytek po zastavení) délku snímku ještě nemají, tato
+  kontrola je nepokrývá.
+  Druhá příčina `not_comparable`: v porovnávaném úseku nebo v části za ním,
+  kam sahá pevné nebo hledané zpoždění, chybí bloky zvukového výstupu
+  (zvukové zařízení je v MAX SPEED vynechá, headless ne), od toho snímku je
+  výstup proti referenci posunutý - místo čísel `error`, `reason`,
+  `sdl_shift_frame` (první snímek se změněným posunem), `sdl_empty_frames`,
+  `sdl_minus_ref_samples`, bez `window`. Ztráta bloků později nezneplatní
+  starší úsek a souvislý úsek po mezeře se porovná se vzorky výstupu od
+  skutečného začátku svého prvního snímku. Ve vydané verzi dalo takové okno
+  `ok` se vzorky výstupu z jiného snímku.
 
 ### `emu_audio_capture_pcm`
 
@@ -2128,8 +2354,65 @@ base64, výchozí 32768, nejvýš 4 MiB). Převzorkování průměruje (analytic
 náhled); `rate` 44100 se `stereo` vrací vzorky reference.wav / sdl.wav
 bajt po bajtu. Vrací `source`, `segment`, `live`, `rate`, `channels`,
 `from_sample`, `samples`, `frames_out`, `next_sample` (odsud pokračovat),
-`end_of_data`, `truncated`, `available` [první, příští], `gap`,
+`end_of_data`, `truncated`, `available` [první, příští], `gap` (jen
+u neprázdného požadavku), `frame_range` (u okna podle snímků, jinak null),
 `encoding`, `data_b64`.
+
+Okno podle snímků (`frame_from`, `frames`) začíná prvním vzorkem snímku
+`frame_from` a končí před prvním vzorkem snímku `frame_from + frames`
+ve zvoleném proudu, takže rozsahy vzorků oken po snímcích na sebe
+navazují (`from_sample` dalšího = `next_sample` předchozího). Hranice drží
+zachycení v indexu po celou dobu, co je zvuk snímku v paměti PCM (nezávisle
+na paměti souhrnů snímků, při každé rychlosti i po její změně), takže
+snímek přečtený po zahození jeho souhrnu vrátí tytéž vzorky. Okno pokrývá
+jen uzavřené snímky; co pokrýt nejde, ohlásí `frame_range`: `requested`
+[od, do), `returned` [od, do), `closed_frames` (počet uzavřených snímků
+= číslo dosud otevřeného), `held_from` (nejstarší snímek s drženou
+hranicí), `status` (`complete`, `partial`, `empty`) a `reasons`
+(`start_after_last_closed_frame` - okno začíná na otevřeném snímku nebo
+za koncem zachycení, je prázdné a `from_sample` je konec uzavřených snímků,
+další PCM, např. blok zvukového výstupu po posledním snímku, se čte přes
+`sample_from`; `end_after_last_closed_frame` - konec oříznut na poslední
+uzavřený snímek, takže snímky N-1 a N společně = N-1 samostatně;
+`start_boundary_not_held` - hranice začátku se už nedrží, zvuk těch snímků
+paměť zahodila, okno začíná `held_from`; `no_closed_frames`). `status`
+a `reasons` popisují jen hranice snímků. Zvuk snímku může paměť PCM
+přepsat, i když hranice ještě drží (index je společný pro oba proudy).
+Okno vzorků podle snímků je pevné: vrátí se jen vzorky okna, které paměť
+PCM ještě drží, nikdy vzorky dalšího snímku. `frame_range` to hlásí
+zvlášť: `samples_requested` [od, do) = okno vzorků vrácených snímků (se
+`samples` od začátku prvního z nich; konec je jako u `requested` nasycený
+na INT64_MAX, takže ani `samples` = INT64_MAX nedá záporné číslo; všechny
+parametry jsou celá čísla do INT64_MAX), `samples_held` [od, do) = jeho část
+v paměti v okamžiku kopie, `audio_status` (`complete` celé okno,
+`partial` část přepsaná nebo ještě nezachycená, `lost` žádný vzorek -
+odpověď má 0 vzorků a `from_sample` = `next_sample` = konec okna u přepsaného
+zvuku a začátek okna u ještě nezachyceného, `none`
+prázdné okno) a `audio_reasons` (`pcm_overwritten`, `pcm_not_captured`).
+`gap` [od, do) jsou přepsané vzorky jen uvnitř požadovaného okna. Strop
+`max_bytes` platí pro zachovanou část (`truncated`); pokračovat se dá přes
+`sample_from` = `next_sample` a `samples` do konce okna. Za běhu zachycení
+se průnik bere spolu s kopií (pod jedním zámkem), `available` v téže
+odpovědi je držený úsek v tom okamžiku. Čtení přes `sample_from` (kurzor)
+se nemění: přepsaný začátek přeskočí a vrátí `samples` vzorků od
+nejstaršího drženého (`gap` = přeskočená část). Odhad ani zvuk z jiného
+času se nevrací; `samples` u prázdného okna nic nepřidá.
+Index zabere 16 B na snímek: při výchozích 60 s PCM PAL 48 KB a roste
+podle potřeby (nejvýš asi 5,3 MB při rychlosti 1 %). Při `rate` 44100 se `stereo` je spojení dat oken
+bajt po bajtu totéž co jedno okno přes stejné snímky. Při jiném `rate` se
+každé okno převzorkuje zvlášť (počet výstupních vzorků se zaokrouhlí pro
+každé okno, průměrování začíná na začátku okna), takže se spojení od
+jednoho okna může lišit délkou i hodnotami (12 oken po snímku při 11025 Hz mono
+na MZ-800: 2640 místo 2644 hodnot, liší se 2420 z nich, na hranách
+obdélníku až o 57 % špičky); pro souvislý převzorkovaný úsek je lepší jedno
+okno. Snímek zachycení je
+jedna synchronizační událost emulace: při 100 % snímek obrazu, při
+vlastní rychlosti úsek o délce rychlost krát snímek. Reference má za něj
+vzorky jeho emulovaného času (při 50 % asi 441, při 200 % asi 1763 na
+PAL), zvukový výstup jeden blok 881 nebo 882 vzorků (NTSC 735 nebo 736)
+bez ohledu na rychlost; bez zvukového zařízení je to blok předchozího
+snímku. Okno se `sample_from` a bez `samples` má délku `frames` snímků
+podle krystalu (881,36 nebo 735,95 vzorku na snímek).
 
 ## Media tools
 
@@ -2140,7 +2423,7 @@ Sjednocený přístup k media operacím napříč 11 podporovanými sloty:
 | `cmt` | CMT pásek (.tmz, .tzx, .mzf, .m12, .mzt, .tap, .wav, .wave) |
 | `fdc0_fd0` .. `fdc0_fd3` | WD279x FDC0 (standard, porty 0xD8-0xDF) mechaniky 0..3 (.dsk) |
 | `fdc1_fd0` .. `fdc1_fd3` | WD279x FDC1 (secondary, porty 0x58-0x5F) mechaniky 0..3 (.dsk) |
-| `qd` | Quick Disk (.qd) |
+| `qd` | Quick Disk MZ-1F11 (.mzq; .qdf jen pro čtení) |
 | `ide8` | IDE8 master HDD (.img) |
 
 Slot není dostupný pokud arch sestava nemá příslušný HW modul. V
@@ -2276,7 +2559,7 @@ auto-eject (= ekvivalent eject + insert v jednom kroku).
 ```
 emu_media_insert(slot="fdc0_fd0", path="/disks/cpm.dsk")
 emu_media_insert(slot="fdc1_fd0", path="/disks/data.dsk")
-emu_media_insert(slot="cmt", bytes_b64="...", ro=True)
+emu_media_insert(slot="cmt", path="/pasky/hra.mzf")
 emu_media_insert(slot="qd", path="/disks/hra.mzq", ro=True)
 ```
 
@@ -2285,6 +2568,40 @@ Vrací `{"ok": true, "slot": "fdc0_fd0", "result_code": 0}`.
 Do historie naposledy vložených médií (Recent media v overlay menu, sekce
 INI `[RECENT_MEDIA]`) se vložení přes MCP nezapisuje; totéž platí pro
 `emu_cmt_open`.
+
+Obraz vložený s `path` si konfigurace pamatuje stejně jako výběr v GUI:
+obraz diskety (`[FDC] wd279x_fdd<n>_dskpath`, `[FDC1] fdc1_fdd<n>_dskpath`),
+obraz Quick Disku (`[QDISK] mz1f11_std_filepath` s `mz1f11_type =
+STANDARD` a `mz1f11_write_protected` podle `ro`) a obraz IDE8
+(`[IDE8] hdd0_filepath`, `hdd0_connected = 1`). Soubor INI se zapíše při
+ukončení emulátoru (ne v okamžiku vložení a s `--no-save-ini` vůbec);
+příští start obraz vloží znovu. Páska se do INI neukládá, příští start je
+tedy bez pásky. S připojeným Unicardem (výchozí nastavení) přepne každý
+start Quick Disk na zavaděč Unicard (záměrně, stejně jako připojení
+Unicardu v menu): obraz z INI se nevloží, jeho cesta ale v INI zůstane.
+Přepnutí Quick Disku na MZ-1F11 (menu,
+`emu_periph_attach(kind="qd", options={"type": "mz1f11"})` nebo
+odpojení Unicardu v menu) obraz z INI vloží, stejně jako start
+s odpojeným Unicardem (`[UNICARD] connected = 0`); bez cesty obrazu v INI
+zůstane mechanika prázdná. Přepnutí zpět na zavaděč Unicard
+`mz1f11_std_filepath` nemění.
+
+Obraz vložený s `bytes_b64` se dekóduje do dočasného souboru
+(`mcp-media-XXXXXX` v adresáři pro dočasné soubory) a konfiguraci nemění:
+INI si nechá cestu obrazu, kterou mělo před vložením (u Quick Disku
+i `mz1f11_write_protected`; `ro` platí jen pro vložený obraz), takže
+příští start vloží obraz z INI (Quick Disk s připojeným Unicardem viz
+výše). Mechanika se přepne na MZ-1F11 stejně
+jako s `path` (INI pak má `mz1f11_type = STANDARD`), cesta obrazu v INI
+ale zůstane. Neúspěšné vložení diskety
+s `bytes_b64` cestu v INI nechá (s `path` ji vyčistí). Dočasný soubor
+obrazu diskety a Quick Disku se smaže hned po vložení (obraz drží paměť
+ve výchozím režimu úložiště `cached`); disk IDE8 má soubor otevřený
+a emulátor dočasný soubor smaže při vysunutí obrazu, při vložení jiného
+obrazu a při ukončení. Dočasný soubor, který zůstal po pádu nebo
+násilném ukončení emulátoru, se smaže při některém z dalších startů
+režimu MCP pipe nebo MCP TCP serveru, jakmile je starší než jeden den.
+Obraz vložený s `path` se nemaže nikdy.
 
 Sloty `fdc0_fd*` a `fdc1_fd*`: když je tentýž soubor obrazu už vložený
 v jiné disketové mechanice, vloží se obraz **chráněný proti zápisu** (do
@@ -2300,7 +2617,12 @@ a ověří, takže soubor, který nejde otevřít (chybí, je poškozený nebo
 nepodporovaný), vrátí chybu a vloženou pásku, její neuložené změny
 i probíhající nahrávání nechá beze změny. Odpověď má `warning` s textem
 "Unsaved tape changes were discarded", když dosavadní páska měla
-neuložené změny nebo běželo nahrávání, a varování otevření pásky.
+neuložené změny nebo běželo nahrávání, a varování otevření pásky. Slot
+`cmt` bere jen `path`: formát pásky se pozná podle přípony jména souboru,
+proto `bytes_b64` vrátí chybu "bytes_b64 is not supported for the cmt
+slot ..." a vložená páska se nezmění. Program MZF předaný jako
+`bytes_b64` jde nahrát přes `emu_media_load_mzf` nebo spustit přes
+`emu_media_run_mzf`.
 
 Slot `qd` připojí obraz Quick Disku MZ-1F11 (`.mzq`). Soubor musí
 existovat (nový prázdný obraz vytvoří dialog Quick Disku v GUI).
@@ -2308,7 +2630,10 @@ Pokud mechanika není připojená jako MZ-1F11 (výchozí je zavaděč
 Unicard), přepne ji stejně jako volba MZ-1F11 v menu, tedy odpojí
 zavaděč Unicard v QD; odpověď to oznámí položkou
 `"switched_to_mz1f11": true`. `ro` nastaví ochranu proti zápisu stejně
-jako přepínač v menu (volba se uloží do konfigurace).
+jako přepínač v menu (volba se uloží do konfigurace). Slot přijme také
+obraz QDF (`.qdf`, pozná se podle hlavičky `-QD format-`): ten se vloží
+vždy chráněný proti zápisu bez ohledu na `ro` a do souboru se nezapisuje
+(viz dokumentace Quick Disku, oddíl Obrazy QDF).
 
 ### `emu_media_eject`
 
@@ -2320,7 +2645,10 @@ emu_media_eject(slot="fdc0_fd0")
 
 Vrací `{"ok": true, "slot": "fdc0_fd0"}`. Slot `cmt` se chová jako
 `emu_cmt_eject`: `warning` "Unsaved tape changes were discarded", když
-páska měla neuložené změny nebo běželo nahrávání.
+páska měla neuložené změny nebo běželo nahrávání. Slot `qd` s obrazem
+MZ-1F11 smaže cestu obrazu v INI (`mz1f11_std_filepath`, jako Unmount v menu);
+se zavaděčem Unicard v mechanice vysune jen zavaděč a cesta obrazu
+MZ-1F11 zůstane (pozdější přepnutí na MZ-1F11 ten obraz vloží).
 
 ### `emu_media_state`
 
@@ -2336,7 +2664,7 @@ Vrací:
 {
   "count": 11,
   "slots": [
-    {"slot": "cmt",      "inserted": true,  "path": "/cassettes/sapo-p.mzf", "ro": false},
+    {"slot": "cmt",      "inserted": true,  "path": "sapo-p.mzf", "ro": false},
     {"slot": "fdc0_fd0", "inserted": false, "path": "", "ro": false},
     {"slot": "fdc0_fd1", "inserted": false, "path": "", "ro": false},
     {"slot": "fdc0_fd2", "inserted": false, "path": "", "ro": false},
@@ -2350,6 +2678,15 @@ Vrací:
   ]
 }
 ```
+
+`path` je to, co emulátor drží o vloženém médiu, podle slotu:
+
+| Slot | `path` |
+|------|--------|
+| `cmt` | Jen jméno souboru bez složky (`sapo-p.mzf`), jak ho ukazuje okno kazety: jméno souboru, ze kterého se páska otevřela nebo do kterého se naposledy uložila (`emu_cmt_save`). Bez pásky a u pásky bez souboru (`emu_cmt_new_tape`) `""`. Celou cestu si pamatujte z volání `emu_media_insert` / `emu_cmt_open`. |
+| `fdc0_fd*`, `fdc1_fd*` | Cesta obrazu tak, jak byla zadána (`emu_media_insert`, menu, hodnota INI při startu). Prázdná mechanika `""`. |
+| `qd` | Cesta otevřeného obrazu; se zavaděčem Unicard cesta obrazu zavaděče (`unicard/mzfloader.mzq` ve složce SD karty Unicardu, výchozí `SD-mz800`). Bez média `""`. |
+| `ide8` | Cesta otevřeného obrazu tak, jak byla zadána (relativní hodnota INI, např. výchozí `hdd0-mz800.img`, zůstane relativní; emulátor ji otevře ve složce konfigurace). Bez obrazu hodnota INI `hdd0_filepath` a `inserted: false`. |
 
 `ro` je skutečná ochrana vloženého média proti zápisu (volba uživatele,
 soubor bez práva zápisu, zavaděč Unicard v Quick Disku); bez média
@@ -2400,6 +2737,11 @@ Whitelist:
   ostatní živé klíče se hodnota při ukončení uloží do INI, zůstane tedy
   nastavením uživatele; při přehrávání záznamu vstupů zápis projde, ale
   platí jen do konce přehrávání, pak se vrátí hodnota z doby před ním)
+- `CMT/dir_order` (klíčové slovo `name` nebo `time`; pořadí souborů, které
+  volba příkazové řádky `--cmt <adresář>` vezme z adresáře: podle jména
+  s čísly jako čísly, nebo podle času změny; platí od příštího spuštění,
+  `--cmt-order` ho přepíše pro jedno spuštění; jiná hodnota se odmítne
+  s `Invalid value (expected name or time)`)
 - `CMT/run_mzf_device` (text; kód zařízení v registru BC při přímém
   spuštění MZF přes `emu_media_run_mzf` nebo `--run-mzf`: `cmt`, `fd`,
   `qd`, `rd`, `sram` v libovolné velikosti písmen, uloží se malými
@@ -2444,8 +2786,9 @@ emu_settings_get(key="QDISK/mz1f11_type")
 
 `value` je hodnota v konfiguraci: načtená při startu nebo zapsaná přes
 `emu_settings_set`. Změny z menu nebo z jiných nástrojů (např.
-`emu_periph_attach`, `emu_media_insert`) se do ní promítnou až při
-ukládání INI. `live` je hodnota, se kterou emulátor právě pracuje; je
+`emu_periph_attach`, `emu_media_insert`) se do ní většinou promítnou až
+při ukládání INI; cesty obrazu diskety a Quick Disku po
+`emu_media_insert` s `path` v ní jsou hned (s `bytes_b64` se nemění). `live` je hodnota, se kterou emulátor právě pracuje; je
 jen u klíčů přímo navázaných na číselnou proměnnou (připojení a typy
 zařízení, nastavení zobrazení), jinak chybí.
 
@@ -2762,7 +3105,7 @@ klávesu bez SHIFT. Odpověď nese
 `emu_frames` (skutečně uplynulé snímky emulace), `complete`
 a `interrupted` (`true` = sekvenci ukončil breakpoint, pauza nebo
 reset; držená klávesa byla uvolněna). Při normální rychlosti trvá
-sekvence reálný čas (50 snímků = 1 s).
+sekvence reálný čas (50 snímků = 0,999 s, snímky běží podle krystalu).
 
 Všechny HID tools nesou **WARNING** token v description - user
 simulation může vyvolat nezamýšlené chování (= RUN+RETURN, BASIC
@@ -2879,7 +3222,7 @@ pozici). Stejný `(col, bit)` se objevuje vícekrát pod různými jmény.
 
 **Co Claude udělá:**
 
-1. `emu_bp_add(address=0x0000)` -> přidá BP
+1. `emu_bp_add(addr=0)` -> přidá BP
 2. `emu_reset` -> reset
 3. `emu_run(frames=10)` -> emu pojede až narazí na BP nebo doběhne
    10 framů
@@ -2925,8 +3268,12 @@ Args:
   (`Addr: 0x....`, které se přejmenovává při každé změně adresy);
   `auto_name: true` ho vrátí. Platí i pro `emu_bp_update`.
 
-Returns: JSON `{"id": int, "created": bool}`. `id` = -1 při
-selhání. Pokud je `addr_end` nastaveno na jinou hodnotu než `addr`, ale
+Returns: JSON `{"id": int, "created": bool, "addr_hex": str,
+"enabled": bool, "conflict_id": int}`. `id` = -1 při selhání.
+`enabled` je stav po aplikaci všech polí; `enabled` z `fields` se
+uplatní až nakonec, s výsledným typem a adresou. Breakpoint `PC_EXEC` na
+adrese, kterou drží jiný zapnutý `PC_EXEC`, zůstane vypnutý: `conflict_id`
+je ten breakpoint, odpověď nese `warning` a volání přesto uspěje. Pokud je `addr_end` nastaveno na jinou hodnotu než `addr`, ale
 `addr_match_mode` není nastaven na `RANGE` (nový breakpoint začíná
 v `SINGLE`), breakpoint se přesto vytvoří, hlídá jen `addr` a výsledek
 nese navíc `warning`. Pro hlídání rozsahu uveď ve `fields` obě pole,
@@ -3015,20 +3362,28 @@ Args: `enabled` (bool). Returns: `{"enabled": bool}`.
 
 ### `emu_stack_history_reset`
 
-Flush ring bufferu bez vypnutí recording flagu (= UI "Reset
-history" tlačítko před sledováním konkrétní code path). Returns:
-`{"reset": true}`.
+Flush ring bufferu bez vypnutí recording flagu (např. před
+sledováním konkrétní code path; okna zásobníku tuto akci nenabízejí).
+Returns: `{"reset": true}`.
 
 ### `emu_stack_regions_add`
 
 Přidá monitorovaný region. Args: `name` (max 31 znaků), `base`
 (vrchol = nejvyšší addr), `limit` (dno; `base > limit`).
-Validation v `stack_regions_add` (= overlap, duplicate). Returns:
-`{"index": int, "added": bool}` (= -1 při invalidu).
+`stack_regions_add` odmítne neplatné jméno (jiné znaky než písmena,
+číslice a `_`), jméno, které už má jiný region, `base <= limit`
+a devátý region (nejvýš 8). Překryv rozsahu s jiným regionem
+**nekontroluje**: překrývající se regiony přidat jdou, SP a čítače
+push/pop se pak připisují prvnímu z nich v seznamu
+a `emu_stack_regions_edit` u nich přijme jen rozsah, který se už
+nepřekrývá (samotné přejmenování odmítne). Returns: `{"index": int, "added": bool}` (= -1 při
+invalidu).
 
 ### `emu_stack_regions_edit`
 
 Edit regionu na indexu. Args: `index`, `name`, `base`, `limit`.
+Na rozdíl od `emu_stack_regions_add` odmítne i rozsah, který se
+překrývá s jiným regionem (upravovaný region sám se nepočítá).
 Při úspěchu resetuje watermark + push/pop counters (= staré stats
 nesedí na nový rozsah). Returns: `{"updated": bool}`.
 

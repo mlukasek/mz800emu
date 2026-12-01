@@ -26,6 +26,7 @@
 #include "hw-generic/cmt/cmthack.h"
 #include "hw-generic/cmt/cmt_cli.h"
 #include "hw-generic/fdc/fdc_cli.h"
+#include "hw-generic/qdisk/qdisk_cli.h"
 #include "hw-generic/pioz80/pioz80.h"
 #include "hw-generic/printer/printer.h"
 #include "hw-generic/mz1p16/mz1p16_emu.h"
@@ -59,6 +60,7 @@
 #include "debugger/breakpoints.h"
 #include "debugger/stack_regions.h"
 #include "debugger/stack_history.h"
+#include "debugger/timetravel/timetravel.h"
 #include "debugger/dbgapi_emu.h"
 #include "debugger/trace/cputrack.h"
 #include "debugger/trace/ramlog.h"
@@ -194,6 +196,12 @@ static inline void mzarch_main_event_callback_20ms(unsigned event_ticks)
  * g_gdg.total_elapsed.ticks odečetla dvakrát. Čítač podtekl na ~2^32
  * a emulace pak ~240 s zpracovávala události bez provádění instrukcí,
  * další port I/O příkaz v tom okně zablokoval celé MCP.
+ *
+ * Pokud konec snímku zpracuje insideop rozpracované instrukce, insideop
+ * vynutí per-event blok hned za touto instrukcí (událost MZEVENT_BREAK_*
+ * s takty 0, viz mzarch_main_insideop()). Bez toho by per-frame body
+ * čekaly na první událost mimo insideop; procesor, který neustále čeká
+ * u VRAM, by je odložil o mnoho snímků.
  *
  * Pokud konec snímku zpracuje insideop příkazu vykonaného v paused smyčce
  * (port I/O těsně před koncem snímku), příznak zůstane nastavený a Freeze
@@ -331,7 +339,9 @@ static inline void mz800_main_event_callback_screen_done(void)
  * poslední instrukce, MZ-700 typicky 20 taktů GDG, MZ-800 35, každým
  * příkazem; test mcp_dbgapi_io_paused_time). Čekací stavy zápisu do PSG
  * (INSIDEOP_IORQ_PSG_WRITE) zůstávají. Ostatní příkazy op_tstate
- * nemění: snapshot ukládá op_tstate do skrytého stavu CPU.
+ * nemění. Snapshot op_tstate neukládá (načtení ponechá hodnotu z doby
+ * před načtením); zápis debuggeru do paměti jde přes memop cestu bez
+ * dorovnání času, takže na op_tstate po načtení nezávisí.
  *
  * @pre Volá se jen z EMU vlákna v konzistentním bodě mezi instrukcemi
  *      (hlavní smyčka za mzarch_main_process_events() nebo paused smyčka):
@@ -370,14 +380,34 @@ static void mzarch_main_dbgapi_dispatch_one(st_DBGAPI_CMDRQ *rq)
  * @brief Drain fronty dbgapi běžící emulace (per-frame bod hlavní smyčky).
  *
  * Každý příkaz provede mzarch_main_dbgapi_dispatch_one() (dispatch + úklid
- * účtů insideop, viz výše) a dokončí ho.
+ * účtů insideop, viz výše) a dokončí ho. Během operace kroku zpět
+ * (timetravel_busy(), K7) vybere jen PAUSE a FORCE_PAUSE, které operaci
+ * zruší; ostatní příkazy zůstanou ve frontě do konce operace.
  *
  * @pre Viz mzarch_main_dbgapi_dispatch_one().
  * @post Fronta byla v okamžiku kontroly prázdná. Příkaz zařazený během
  *       drainu se vykoná ještě v tomto volání.
  */
+/** @brief Příkazy, které drain běžící emulace vybere i během operace kroku zpět (K7). */
+static bool mzarch_main_tt_cmd_allowed(en_DBGAPI_CMD cmd)
+{
+    return cmd == DBGAPI_CMD_PAUSE || cmd == DBGAPI_CMD_FORCE_PAUSE;
+}
+
 static void mzarch_main_dbgapi_drain(void)
 {
+    if (timetravel_busy())
+    {
+        /* Operace kroku zpět (K7): jen pauza, která operaci zruší; ostatní
+         * příkazy počkají ve frontě na konec operace. */
+        st_DBGAPI_CMDRQ *rq;
+        while ((rq = dbgapi_emu_dequeue_matching(&g_dbgapi_cmdrq_queue, mzarch_main_tt_cmd_allowed)) != NULL)
+        {
+            mzarch_main_dbgapi_dispatch_one(rq);
+            dbgapi_emu_complete(rq);
+        };
+        return;
+    };
     while (dbgapi_emu_has_pending(&g_dbgapi_cmdrq_queue))
     {
         st_DBGAPI_CMDRQ *rq = dbgapi_emu_dequeue(&g_dbgapi_cmdrq_queue);
@@ -663,10 +693,23 @@ static inline void mzarch_sync_ctc0_and_cmt(unsigned instruction_ticks)
  * druhu přístupu) a zpracuje události, které do té chvíle nastaly (i konec
  * snímku). Per-event blok hlavní smyčky pak vynutí hned za instrukcí
  * (událost s takty 0), když čeká přerušení, pauza nebo krok debuggeru,
- * nebo bod B_f záznamu vstupů (s_mzarch_replay_due). Bez vynucení by B_f
+ * bod B_f záznamu vstupů (s_mzarch_replay_due), per-frame body
+ * debuggeru po konci snímku (s_mzarch_frame_done_hooks_due) nebo zastavení
+ * na kroku za touto instrukcí (g_debugger.stop_after_insn, krok zpět;
+ * bez vynucení by krok zpět přistál o krok nebo víc za cílem). Bez vynucení by B_f
  * proběhl až s další naplánovanou událostí a pauza vzniklá v callbacku
  * konce snímku (např. --exit-after-frames) by ho posunula jen při záznamu,
  * ne při přehrávání: rozdílný stav v posledním hashi (změřeno).
+ *
+ * Per-frame body debuggeru (drain fronty dbgapi, kontrola cíle run(frames)
+ * a deadline, Freeze Bytes, sekvence vstupu MCP) běží jen v per-event bloku.
+ * Bez vynucení by čekaly na první událost, která připadne mimo insideop.
+ * Procesor, který neustále čeká u VRAM, ale zpracuje každou událost GDG
+ * uvnitř instrukce: na MZ-1500 při mazání roviny PCG instrukcí LDIR (každý
+ * zápis čeká do konce okna řádku) se per-event blok nespustil asi 10 snímků
+ * a run(frames=50) po startu doběhl 55 až 58 snímků (změřeno na c6097ebd,
+ * emu-experiments cmthack-frames). Vynucení emulovaný stroj nemění, jen
+ * přesune per-frame body na první hranici instrukcí po konci snímku.
  *
  * @param insideop Druh přístupu (určuje čekací stavy).
  * @pre Emu vlákno uvnitř instrukce (callback přístupu CPU).
@@ -844,7 +887,8 @@ static inline void mzarch_main_insideop(const en_INSIDEOP insideop)
         MZ800_MAIN_SET_EVENT(MZEVENT_BREAK_MZARCH_INTERRUPT, 0);
 #ifdef MZ800EMU_CFG_DEBUGGER_ENABLED
     }
-    else if ((EMULATOR_TEST_PAUSED) || (TEST_DEBUGGER_STEP_CALL) || (s_mzarch_replay_due))
+    else if ((EMULATOR_TEST_PAUSED) || (TEST_DEBUGGER_STEP_CALL) || (s_mzarch_replay_due)
+             || (s_mzarch_frame_done_hooks_due) || (g_debugger.stop_after_insn))
     {
 #else
     }
@@ -853,7 +897,10 @@ static inline void mzarch_main_insideop(const en_INSIDEOP insideop)
 #endif
         /* Bod B_f záznamu vstupů hned za touto instrukcí, nezávisle na
          * pauze (viz Doxygen výše). Bez záznamu je s_mzarch_replay_due
-         * vždy false. */
+         * vždy false. Totéž pro zastavení na kroku za touto instrukcí
+         * (g_debugger.stop_after_insn, krok zpět): dorovnání času výše
+         * událost přeplánovalo a pauza by jinak přišla až s další
+         * událostí, o krok nebo víc za cílem. */
         MZ800_MAIN_SET_EVENT(MZEVENT_BREAK_EMULATION_PAUSED, 0);
     };
 }
@@ -960,6 +1007,14 @@ void mzarch_main_report_screen_done_underflow(unsigned ticks)
  * INT, která přišla méně než MZARCH_INTERRUPT_SETUP_TICKS před koncem
  * instrukce (změřeno na MZ-800, viz interrupt.h).
  *
+ * Přijetí INT v HALT: procesor během HALT na sběrnici opakovaně čte bajt za
+ * instrukcí HALT (změřeno na MZ-800 2026-11-26, emu-experiments
+ * im2-vector/hwtest/VYSLEDKY1.md: vektor IM 2 bez PIO = bajt za HALT).
+ * Jádro v HALT paměť nečte, proto se duch sběrnice (regDBUS_latch) nastaví
+ * na tento bajt až tady, těsně před přijetím; nic jiného ho během HALT
+ * nečte. Čtení je bez vedlejších efektů (memory_read_byte_no_se), aby HALT
+ * neplnil heatmapu, CDL ani breakpointy na čtení.
+ *
  * Bez žádosti jedno čtení masky a dvou příznaků jádra (per-event cesta,
  * ne instrukční smyčka).
  */
@@ -992,6 +1047,10 @@ static inline void mzarch_main_process_interrupt(void)
         if (g_mzarch_main.interrupt && int_enabled && !cpu->int_pending)
             z80_int(cpu);
 
+        /* HALT: duch sběrnice je bajt za HALT (cpu->pc = adresa HALT). */
+        if (!is_nmi && cpu->halted)
+            g_mzarch_main.regDBUS_latch = memory_read_byte_no_se((uint16_t)(cpu->pc + 1));
+
 #ifdef MZ800EMU_CFG_DEBUGGER_ENABLED
         /* trace-suite intlog: snapshot stavu PIOZ80 PŘED z80_process_interrupt().
          * Uvnitř z80_process_interrupt() se v IM 2 cestě volá intread_cb
@@ -1000,9 +1059,9 @@ static inline void mzarch_main_process_interrupt(void)
          * g_pioz80.interrupt na PIOZ80_INTERRUPT_RECEIVED + nastaví
          * g_pioz80.interrupt_port_id. Pokud byl PIOZ80 v stavu PENDING,
          * znamená to že vektor pochází z PIOZ80 daisy chain. Jinak (typicky
-         * CTC2 v mzdos) intread_cb early-returnne 0, CPU dispatch skočí na
-         * (I:00) entry a my zdroj identifikujeme z g_mzarch_main.interrupt
-         * masky. */
+         * CTC2 v mzdos) PIOZ80 sběrnici nebudí, intread_cb vrátí ducha
+         * sběrnice (g_mzarch_main.regDBUS_latch), CPU vezme záznam tabulky
+         * (I:duch) a zdroj identifikujeme z g_mzarch_main.interrupt masky. */
         int was_pioz80_pending = (g_pioz80.interrupt == PIOZ80_INTERRUPT_PENDING);
         uint8_t mzarch_irq_mask_before = g_mzarch_main.interrupt;
         /* Callstack: snapshot PC PŘED z80_process_interrupt(). Po
@@ -1028,6 +1087,7 @@ static inline void mzarch_main_process_interrupt(void)
 
         if (interrupt_tstates > 0)
         { /* interrupt byl prijat */
+            g_mzarch_main.int_ack_count++;
 
             /* Potvrzení INTACK patří jen přijetí INT, NMI ho nemá. */
             if (!is_nmi)
@@ -1054,25 +1114,26 @@ static inline void mzarch_main_process_interrupt(void)
             /* trace-suite intlog: zaznamenat IM 2 IRQ accept event.
              *
              * Hook musí být zde (= v mzarch.c) a ne v pioz80_interrupt_ack_im2_cb,
-             * protože ten má early return na ř. 874 pro non-PIOZ80 IRQ a v takovém
+             * protože ten má early return pro non-PIOZ80 IRQ a v takovém
              * případě se hook nikdy nevolá, ačkoliv CPU dispatch reálně proběhl.
              *
-             * vector_table_addr = (I << 8) | (vector & 0xFE), kde vector je hodnota
+             * vector_table_addr = (I << 8) | vector, kde vector je hodnota
              * kterou CPU přečetl z datové sběrnice (cpu->int_vector). Pro PIOZ80
              * IRQ je to port->interrupt_vector, pro non-PIOZ80 je to "duch
              * sběrnice" (g_mzarch_main.regDBUS_latch = poslední byte na DBUS),
-             * protože MZ-800 nemá zařízení dodávající vektor.
+             * protože MZ-800 nemá zařízení dodávající vektor. Bit 0 se
+             * nemaskuje, stejně jako v jádře (src/libs/cpu-z80/z80.c).
              *
              * isr_addr = cpu->pc - PC je v tomto okamžiku už nastavený na ISR
-             * adresu (= hodnota přečtená z (I:vector & 0xFE)).
+             * adresu (= hodnota přečtená z (I:vector)).
              *
              * source_chip rozlišuje kdo dodal vector:
              *  - PIOZ80_PORT_A/B = vektor přišel z PIOZ80 daisy chain
-             *  - CTC2 = INT pin tažený CTC2 (vector = 0, CPU skočil na (I:00))
+             *  - CTC2 = INT pin tažený CTC2 (vector = duch sběrnice)
              *  - FDC = INT pin tažený FDC kontrolérem
              *  - VECTOR_BUS_LATCH = jiný / neresolvable zdroj */
             if (TEST_TRACE_INTLOG_DISPATCH && !is_nmi && cpu->im == 2) {
-                uint16_t vector_table_addr = ((uint16_t)cpu->i << 8) | (cpu->int_vector & 0xFE);
+                uint16_t vector_table_addr = (uint16_t)(((uint16_t)cpu->i << 8) | cpu->int_vector);
                 uint16_t isr_addr = cpu->pc;
                 en_INTLOG_SOURCE_CHIP src;
                 if (was_pioz80_pending) {
@@ -1119,7 +1180,7 @@ static inline void mzarch_main_process_interrupt(void)
                 uint16_t bp_vector_addr = 0;
                 uint16_t bp_isr_addr = cpu->pc;
                 if ( cpu->im == 2 ) {
-                    bp_vector_addr = ( (uint16_t) cpu->i << 8 ) | ( cpu->int_vector & 0xFE );
+                    bp_vector_addr = (uint16_t) ( ( (uint16_t) cpu->i << 8 ) | cpu->int_vector );
                 };
                 /* V1.5.A8.5: int_vector_byte = raw cpu->int_vector
                  * (= RST opcode v IM 0, vec byte v IM 2). */
@@ -1147,7 +1208,7 @@ static inline void mzarch_main_process_interrupt(void)
                 uint16_t cs_isr_addr = cpu->pc;
                 uint16_t cs_im2_vec = 0;
                 if ( cpu->im == 2 ) {
-                    cs_im2_vec = ( (uint16_t) cpu->i << 8 ) | ( cpu->int_vector & 0xFE );
+                    cs_im2_vec = (uint16_t) ( ( (uint16_t) cpu->i << 8 ) | cpu->int_vector );
                 }
                 callstack_on_irq_accept ( pc_before_int, cs_isr_addr,
                                            cpu->im, cs_im2_vec );
@@ -1248,8 +1309,82 @@ static void mzarch_main_emit_state_changed(void)
 #endif
 
 
+#ifdef MZ800EMU_CFG_DEBUGGER_ENABLED
+/**
+ * @brief Odchod z pauzy do běhu: příprava hlavní smyčky na první instrukci.
+ *
+ * Volá se po skončení smyčky pauzy (rozběh, krok) a při pokračování
+ * operace kroku zpět další fází (timetravel_on_pause() vrátil true), kdy
+ * smyčka pauzy vůbec neproběhla. Nastaví přeskočení breakpointu na
+ * aktuálním PC, synchronizuje cputrack, naplánuje události (nebo krok)
+ * a obnoví výstup kazety.
+ *
+ * @param new_run true = nový běh: nové číslo běhu, vynulovaný důvod pauzy
+ *                a událost "resumed" (run_control_on_resume()); false =
+ *                pokračování téhož běhu (K3 krokování zpět).
+ * @pre Emu vlákno, emulace už není v pauze (nebo je vyžádaný krok).
+ */
+static void mzarch_main_leave_pause(bool new_run)
+{
+    /* Po opuštění pause smyčky (= unpause přes F5/F4/F7/F8 nebo Run To
+     * Cursor) nastavíme skip_bp_at_pc na aktuální PC. Hot loop pak
+     * přeskočí BP enforcement pro 1 instrukci na této adrese, aby
+     * uživatel neuvízl v infinite pause loopu (= BP hit → pause →
+     * unpause → BP znovu hit). Vázáno na konkrétní PC, takže pokud
+     * mezi tím proběhne reset (= PC se změní na 0000), skip se
+     * neuplatní na novou adresu a BP na 0000 se správně aktivuje. */
+    g_debugger.skip_bp_at_pc = (int) g_mzarch_main.cpu->pc;
+
+    /* cputrack v3: pojistka pro změny registrů během pauzy mimo dbgapi. */
+    cputrack_sync_check();
+
+    /* Nové číslo běhu, vynulovaný důvod pauzy, událost "resumed" (jen
+     * u rozběhu, ne u kroku). */
+    if (new_run) run_control_on_resume();
+
+    if (TEST_DEBUGGER_STEP_CALL)
+    {
+        MZ800_MAIN_SET_EVENT(MZEVENT_BREAK_EMULATION_PAUSED, 0);
+    }
+    else
+    {
+        mzarch_main_queue_next_event();
+        mzarch_main_resume_interrupt_check();
+        /* Zastavení na kroku hned za příští instrukcí (krok zpět,
+         * run_control_stop_at_step_arm()): blok událostí hned za ní. */
+        if (g_debugger.stop_after_insn)
+        {
+            MZ800_MAIN_SET_EVENT(MZEVENT_BREAK_EMULATION_PAUSED, 0);
+        };
+    };
+
+    cmt_update_output();
+}
+#endif
+
+
 static inline void mzzarch_main_do_emulator_paused(void)
 {
+#ifdef MZ800EMU_CFG_DEBUGGER_ENABLED
+    /* Krok zpět (timetravel.h): konec fáze operace - jako první. Pokračuje-li
+     * operace další fází (hledání po úsecích), emulace už znovu běží
+     * a zastavení se navenek neprojeví: žádný záznam zastavení, nové číslo
+     * běhu ani obnova oken (K3). Jinak vrátí rychlost, potlačení
+     * breakpointů a výsledek ještě před záznamem zastavení. */
+    if (timetravel_on_pause())
+    {
+        mzarch_main_leave_pause(false);
+        return;
+    };
+    /* Řetěz os historie (E3b): konec starší osy = přechod na novější osu;
+     * běh, který si zastavení nastavil, pokračuje bez záznamu zastavení. */
+    if (replay_hist_on_pause())
+    {
+        mzarch_main_leave_pause(false);
+        return;
+    };
+#endif
+
     /* Video záznam: emulace stojí - běh k dočasnému BP (step over / run to cursor)
      * skončil. Musí být před prvním drainem dbgapi níže: pokračování zpracované
      * v první iteraci smyčky by jinak příznak nechalo přežít do volného běhu. */
@@ -1289,6 +1424,7 @@ static inline void mzzarch_main_do_emulator_paused(void)
         json_object_set_int_member ( payload, "cycles",
             (gint64) ( g_mzarch_main.cpu ? g_mzarch_main.cpu->total_cycles : 0 ) );
         json_object_set_int_member ( payload, "ticks", (gint64) gdg_get_total_ticks ( ) );
+        json_object_set_int_member ( payload, "step", (gint64) g_mzarch_main.step_count );
         json_object_set_int_member ( payload, "run_seq", (gint64) run_log_current ( NULL ) );
         json_object_set_int_member ( payload, "state_rev", (gint64) g_state_rev );
         event_bus_emit ( "step_done", payload );
@@ -1397,33 +1533,11 @@ static inline void mzzarch_main_do_emulator_paused(void)
         };
     };
 
-    /* Po opuštění pause smyčky (= unpause přes F5/F4/F7/F8 nebo Run To
-     * Cursor) nastavíme skip_bp_at_pc na aktuální PC. Hot loop pak
-     * přeskočí BP enforcement pro 1 instrukci na této adrese, aby
-     * uživatel neuvízl v infinite pause loopu (= BP hit → pause →
-     * unpause → BP znovu hit). Vázáno na konkrétní PC, takže pokud
-     * mezi tím proběhne reset (= PC se změní na 0000), skip se
-     * neuplatní na novou adresu a BP na 0000 se správně aktivuje. */
-    g_debugger.skip_bp_at_pc = (int) g_mzarch_main.cpu->pc;
+    /* Řetěz os historie (E3b): běh ze starší osy zastaví na jejím konci. */
+    replay_hist_before_resume(TEST_DEBUGGER_STEP_CALL);
 
-    /* cputrack v3: pojistka pro změny registrů během pauzy mimo dbgapi. */
-    cputrack_sync_check();
-
-    /* Nové číslo běhu, vynulovaný důvod pauzy, událost "resumed" (jen
-     * u rozběhu, ne u kroku). */
-    run_control_on_resume();
-
-    if (TEST_DEBUGGER_STEP_CALL)
-    {
-        MZ800_MAIN_SET_EVENT(MZEVENT_BREAK_EMULATION_PAUSED, 0);
-    }
-    else
-    {
-        mzarch_main_queue_next_event();
-        mzarch_main_resume_interrupt_check();
-    };
-
-    cmt_update_output();
+    /* Rozběh nebo krok: nový běh (viz mzarch_main_leave_pause()). */
+    mzarch_main_leave_pause(true);
 
 #else // MZ800_DEBUGGER neni povolen
 
@@ -1471,6 +1585,15 @@ static inline void mzzarch_main_do_emulator_paused(void)
     };
     mzarch_main_resume_interrupt_check();
 #endif
+}
+
+
+bool mzarch_main_boundary_flags_idle(void)
+{
+#ifdef MZ800EMU_CFG_DEBUGGER_ENABLED
+    if (s_mzarch_frame_done_hooks_due) return false;
+#endif
+    return !s_mzarch_replay_due;
 }
 
 
@@ -1617,6 +1740,8 @@ static void mzarch_main_reset(void)
      * generický reset pro tlačítko Reset / restart emu). Emit COLD_RESET. */
     eventlog_sys_event ( EVENTLOG_SYS_COLD_RESET, 0 );
 #endif
+    /* Režim historie: reset mimo záznam a přehrávání osu přeruší (replay.h). */
+    replay_hist_on_reset();
 }
 
 #ifdef MZ800EMU_CFG_DEBUGGER_ENABLED
@@ -1765,6 +1890,15 @@ void mzarch_main(void)
     (void) fdc_cli_report();
 #endif
 
+#if CFG_HWEXT_HAVE_QDISK
+    /* CLI volby --qd, --qd-readonly: Quick Disk z příkazové řádky. Až po
+     * inicializaci Unicardu (ten při startu přepne QD na svůj zavaděč)
+     * a před hlavní smyčkou, takže program z --run-mzf (i s
+     * --run-mzf-device qd) najde disk v mechanice. Obraz, který nejde
+     * otevřít, = konec s chybou (v GUI pauza se zprávou). */
+    (void) qdisk_cli_apply();
+#endif
+
     /* CLI volby --cmt, --cmt-play, --cmt-play-pause, --cmt-boot: vložení
      * pásky do virtuálního CMT (po --run-mzf, aby program spuštěný z CLI
      * mohl další díly nahrát z této pásky). */
@@ -1902,6 +2036,10 @@ void mzarch_main(void)
 #endif
 #endif
         g_mzarch_main.instruction_tstates = z80_step(g_mzarch_main.cpu);
+        /* Číslo kroku (krokování zpět, timetravel.h): bezpodmínečné přičtení,
+         * žádná podmínka v horké cestě; cena pod rozlišením měření (step-back
+         * E0, M6). */
+        g_mzarch_main.step_count++;
 
 #ifdef MZ800EMU_CFG_DEBUGGER_ENABLED
         /* Háčky po instrukci (trace-suite cputrack, profiler podle PC) -
@@ -1914,7 +2052,7 @@ void mzarch_main(void)
          * wait_extra_tstates = g_mzarch_main.instruction_wait_tstates,
          * akumulovany v INSIDEOP_MREQ_MZ700_VRAMCTRL a INSIDEOP_IORQ_PSG_WRITE
          * paths, v čekání zařízení na sběrnici MZ-700 (mz700_devbus.c) a v čekacím
-         * taktu monitorové ROM MZ-700 (memory_rom_0000_read_wait).
+         * taktu monitorové ROM MZ-700 a MZ-1500 (memory_rom_0000_read_wait).
          * V T-states units (z80 ISA), saturated na 0xFFFFFFFF. */
         uint32_t post_insn_hooks = g_mzarch_post_insn_hooks;
         if ( post_insn_hooks ) {
@@ -2010,8 +2148,8 @@ void mzarch_main(void)
              * I/O a zápisy do paměti z příkazů nemohou zpracovat konec snímku
              * podruhé. Kontrola je v per-event bloku, ne v per-instruction
              * hot path. Pokud konec snímku zpracovala insideop uvnitř
-             * instrukce, provede se drain v nejbližším dalším průchodu tímto
-             * blokem (nejpozději s další událostí). Před
+             * instrukce, insideop vynutí průchod tímto blokem hned za
+             * instrukcí (s_mzarch_frame_done_hooks_due). Před
              * mzarch_main_process_interrupt(), aby IRQ/NMI inject a změny
              * registrů z příkazů viděla obsluha přerušení ihned, stejně jako
              * při drainu v callbacku. */
@@ -2038,7 +2176,7 @@ void mzarch_main(void)
              * path -> zanedbatelný dopad. V default stavu (oba příznaky 0)
              * jedno bitové OR a jedna větev, branch predictor naučí "vždy
              * false". */
-            if ( g_debugger.run_frames_active | g_debugger.run_deadline_active )
+            if ( g_debugger.run_frames_active | g_debugger.run_deadline_active | g_debugger.stop_after_insn )
             {
                 /* Frame-bounded run i deadline v emulovaném čase (run_control.h):
                  * jedna podmínka v default stavu, vyhodnocení mimo smyčku. */

@@ -139,11 +139,25 @@ Ticho je v nahrávce nulová úroveň.
 
 ### Podle reality
 
-Nahrávka sleduje hodiny na zdi: 50krát za sekundu (na MZ-700 NTSC a MZ-1500
-60krát) vezme obraz, který byl naposledy na obrazovce, a zvuk, který šel do
-reproduktorů. Hodí se pro návody
-a živé ukázky, kde má divák vidět to, co jste viděli vy - včetně pauz,
-zrychlení a práce v debuggeru.
+Nahrávka sleduje hodiny na zdi: zapisuje obraz, který šel na obrazovku, a zvuk,
+který šel do reproduktorů, a to tempem emulace při 100 % (stejně jako skutečný
+počítač asi 50,04 snímku za sekundu, na MZ-700 NTSC a MZ-1500 asi 59,92). Při
+normální rychlosti tak emulované snímky jdou ve videu za sebou bez opakování
+a vynechávání, i když je emulátor dokončuje nerovnoměrně. Snímek se opakuje
+nebo vynechá jen tam, kde se emulace od hodin na zdi opravdu rozejde: pauza,
+jiná rychlost než 100 %, zaseknutí nebo počítač, který emulaci nestíhá (záznam
+se pak snaží opakovat snímky po jednom a rozložit je rovnoměrně). Na začátku
+nahrávky a po přepnutí z emulačního času se první obraz dvakrát až třikrát
+zopakuje a hned za tím se může vynechat jeden snímek; po pauze emulace
+s nastavením Skip a po pauze nahrávání video navazuje bez opakování (měřeno bez
+okna na MZ-800). Na konci nahrávky vypadnou poslední emulované snímky, ke kterým
+ještě nevznikl zvuk: obvykle nejvýš dva, na MZ-800 se zapnutým bitem CKSW až
+čtyři. MZ-800 se zapnutým
+bitem CKSW (zkrácené řádky) má snímky asi o 1/70 kratší, takže se asi každý
+70. snímek vynechá. Ve velmi dlouhé nahrávce se navíc může výjimečně zopakovat
+nebo vynechat i jednotlivý snímek, protože hodiny zvukové karty nejdou přesně
+jako hodiny počítače. Hodí se pro návody a živé ukázky, kde má
+divák vidět to, co jste viděli vy - včetně pauz, zrychlení a práce v debuggeru.
 
 - **Pauza emulace** se nahraje podle nastavení **Emulation paused**: *Skip*
   (výchozí; během pauzy se nic nezapisuje, video po ní plynule pokračuje),
@@ -180,16 +194,19 @@ a pauza ve videu není, takže změna rychlosti, načtení snapshotu ani pauza
 značku nedostanou - zůstanou jen jako značky stavu v `cuts.json`. Pokud
 kapitoly nechcete, vypněte **Automatic markers** nebo je smažte z `cuts.json`.
 
-Naměřené vlastnosti režimu podle reality (dva testovací programy, jedno až tři
-měření na variantu; obraz o 60 snímcích za sekundu v okně byl měřen jen na
-MZ-1500, MZ-700 NTSC jen bez okna - berte je jako orientační, ne jako
-záruku):
+Naměřené vlastnosti režimu podle reality (MZ-800 a MZ-1500, tři nahrávky na
+variantu, na jednom počítači a jeho zvukové kartě; MZ-700 neměřeno - berte je
+jako orientační, ne jako záruku):
 
-- Zvuk a obraz jsou sladěné v rámci jednoho snímku videa: průměrná odchylka
-  zvuku proti obrazu byla při 50 i 60 snímcích za sekundu od -15 ms (zvuk dřív)
-  do +12 ms (zvuk později); jednotlivá místa se liší až o jeden snímek videa.
-- Po každé pauze emulace začne zvuk znovu s asi 60 až 80 ms ticha (asi
-  4 snímky videa; měřeno na MZ-800).
+- Zvuk a obraz jsou sladěné zhruba v rámci jednoho snímku videa. Měřeno
+  programem, který ve stejném okamžiku změní obraz a pustí tón, jako posun
+  zvuku proti obrazu oproti nahrávce v emulačním čase: MZ-800 bez okna -20 ms
+  (zvuk dřív), v okně se zvukovou kartou +7 až +8 ms (zvuk později); MZ-1500
+  bez okna -3 až -6 ms, v okně +10 až +14 ms. Jednotlivá místa nahrávky se od
+  průměru liší nejvýš asi o půl snímku.
+- Na začátku nahrávky a po přepnutí z emulačního času zpět podle reality začne
+  zvuk s asi 40 až 60 ms ticha (2 až 3 snímky videa); po pauze emulace
+  s nastavením Skip navazuje zvuk bez ticha (měřeno bez okna na MZ-800).
 - Nahrávka obsahuje přesně zvuk, který šel do reproduktorů. Proto se v ní
   může objevit i vlastnost zvukového výstupu emulátoru: tón PSG občas asi na
   jeden snímek "zamrzne" na stálé úrovni (změřeno na MZ-1500, v testu dvakrát
@@ -237,8 +254,16 @@ konfiguračního souboru emulátoru; změny platí od další nahrávky, kromě 
 základny, která se po změně a OK přepne hned).
 Čísla v konfiguračním souboru jsou **šestnáctková**, tak jak je emulátor zapisuje
 (`transition_ms = 0x1f4` znamená 500 ms); i hodnota bez předpony `0x` se čte
-šestnáctkově (`transition_ms = 500` by znamenalo 1280 ms). Hodnoty raději
-měňte v dialogu Settings.
+šestnáctkově (`transition_ms = 500` by znamenalo 1280 ms). Hodnotu, kterou
+emulátor nemůže použít (není šestnáctkové číslo, nebo je mimo meze), nahradí
+výchozí a ohlásí ji řádkem `WARNING: config file ...` na konzoli (ve Windows
+spusťte emulátor s `--console`). Hodnoty raději měňte v dialogu Settings.
+
+Dialog Settings má tři záložky: **General** (výstupní adresář, zvuk, retake
+a značky), **Transitions** (přechody) a **Time base** (předvolby, časová
+základna a režim podle reality). Všechny upravují totéž rozepsané nastavení;
+uloží ho až **OK** (nebo Enter), **Cancel**, Esc a křížek ho zahodí. Řádky
+záložky Time base mají zkrácené popisky, plné znění ukáže tooltip.
 
 | Nastavení | INI klíč | Význam |
 |-----------|----------|--------|
@@ -246,20 +271,20 @@ měňte v dialogu Settings.
 | Audio sample rate | `audio_rate` | 48 000 Hz (výchozí, v INI `0xbb80`) nebo 44 100 Hz (`0xac44`). |
 | Retake mode | `retake_mode` | `0x00` = Off, `0x01` = Discard frames (výchozí), `0x02` = Keep as cut. |
 | Default transition | `default_transition` | Výchozí přechod na hranicích segmentů: `cut`, `fade` (výchozí), `crossfade`, `card`. |
-| Transition length [ms] | `transition_ms` | Délka přechodu v ms (0 až 5000, výchozí 500 = `0x1f4`). |
+| Transition length (ms) | `transition_ms` | Délka přechodu v ms (0 až 5000, výchozí 500 = `0x1f4`). |
 | - | `keyframe_interval` | Interval klíčových snímků ve snímcích videa (1 až 3000, výchozí 250 = `0xfa`). Jen v INI souboru. |
 | Time base | `timebase` | `emulated` (výchozí, emulační čas) nebo `realtime` (podle reality). Přepíná i `Alt + U`. |
-| Emulation paused (real time) | `realtime_pause` | `skip` (výchozí), `freeze` (zamrzlý obraz a ticho), `freeze_capped` (zamrzlý obraz nejvýš po limit). |
-| Frozen pause limit [s] | `realtime_pause_cap_s` | 1 až 60 s, výchozí 3 (`0x03`); platí pro `freeze_capped`. |
-| Speed other than normal (real time) | `realtime_speed` | `as_seen` (výchozí, jak je vidět) nebo `emulated_when_fast` (přepnout na emulační čas). |
-| Sound when faster than normal (real time) | `realtime_turbo_audio` | `as_heard` (výchozí), `silence`, `attenuate` (-12 dB). Platí pro `as_seen`. |
-| Record debugger steps (real time) | `record_debugger_steps` | `0` = krokování v debuggeru vynechat (výchozí), `1` = nahrát jako zamrzlý obraz. |
+| Emulation paused | `realtime_pause` | `skip` (výchozí), `freeze` (zamrzlý obraz a ticho), `freeze_capped` (zamrzlý obraz nejvýš po limit). |
+| Frozen pause limit (s) | `realtime_pause_cap_s` | 1 až 60 s, výchozí 3 (`0x03`); platí pro `freeze_capped`. |
+| Other speed | `realtime_speed` | `as_seen` (výchozí, jak je vidět) nebo `emulated_when_fast` (přepnout na emulační čas). |
+| Sound when faster | `realtime_turbo_audio` | `as_heard` (výchozí), `silence`, `attenuate` (-12 dB). Platí pro `as_seen`. |
+| Record debugger steps | `record_debugger_steps` | `0` = krokování v debuggeru vynechat (výchozí), `1` = nahrát jako zamrzlý obraz. |
 | Save state marks for export | `state_marks` | `sidecar` (výchozí; značky stavu do `cuts.json`) nebo `none`. |
 | Automatic markers | `auto_markers` | `1` = zapnuto (výchozí), `0` = vypnuto. |
 
 ### Předvolby
 
-Tlačítka **Preset** v dialogu Settings nastaví několik hodnot najednou; každou
+Přepínač **Preset** v dialogu Settings (záložka Time base) nastaví několik hodnot najednou; každou
 z nich pak můžete změnit samostatně. Dialog ukazuje, které předvolbě aktuální
 nastavení odpovídá (nebo "custom" = vlastní).
 
@@ -299,6 +324,8 @@ měnícím obrazem může být soubor větší [neověřeno].
   "framebuffer_width": 928, "framebuffer_height": 288,
   "canvas": { "x": 154, "y": 46, "width": 640, "height": 200 },
   "fps_num": 50, "fps_den": 1,
+  "gdg_clk_hz": 17721600, "ticks_per_frame": 354432,
+  "real_clk_hz": 17734475, "frames_per_sec_real_num": 17734475, "frames_per_sec_real_den": 354432,
   "audio_rate": 48000, "default_transition": "fade", "transition_ms": 500,
   "parts":    [ { "file": "x.avi", "first_frame": 0 } ],
   "segments": [ { "start": 0, "end": 1500, "transition_in": "none" },
@@ -325,6 +352,13 @@ měnícím obrazem může být soubor větší [neověřeno].
   `fps_num`, `fps_den`: platforma (`mz700`, `mz800`, `mz1500`), TV norma (`pal`,
   `ntsc`), rozměr obrazu emulátoru, plocha obrazu v něm (pro výřez `canvas`)
   a snímková frekvence. Neměňte je.
+- `gdg_clk_hz`, `ticks_per_frame`, `real_clk_hz`, `frames_per_sec_real_num`,
+  `frames_per_sec_real_den`: takt nahrávky pro export s `--clock crystal`
+  (viz [Export do MP4](#export-do-mp4)): jmenovitý takt časové osy AVI
+  (`ticks_per_frame` x `fps_num` / `fps_den`), počet taktů jednoho snímku,
+  krystal skutečného počítače a jeho snímková frekvence jako zlomek (krystal /
+  takty snímku). Nahrávky ze starších verzí je nemají; export pak vezme takt
+  podle platformy. Neměňte je.
 - Nahrávky ze starší verze emulátoru mají `"version": 1` (rozměr 928x288 bez
   zdvojených řádků), `"version": 2` (bez `events`) nebo `"version": 3` (bez
   popisu platformy); jsou to vždy nahrávky z MZ-800. Exportní skript zvládá
@@ -343,7 +377,8 @@ python3 videorec_export.py nahravka.cuts.json -o video.mp4
 ```
 
 Výstup je H.264 (High, yuv420p, BT.709), AAC 48 kHz, se snímkovou frekvencí
-nahrávky (50 snímků/s, z MZ-700 NTSC a MZ-1500 60 snímků/s) a soubor kapitol
+nahrávky (50 snímků/s, z MZ-700 NTSC a MZ-1500 60 snímků/s; s `--clock crystal`
+se snímkovou frekvencí skutečného počítače, viz níže) a soubor kapitol
 `video.chapters.txt` ve formátu pro popis YouTube. Obraz se zvětšuje celočíselně
 metodou nearest neighbor (ostré pixely) a doplní se černými okraji na cílové
 rozlišení.
@@ -361,6 +396,7 @@ Přepínače:
 | `--font` | soubor fontu TTF; povinný s `--card-text` | - |
 | `--crf` | kvalita H.264 (menší = lepší) | `12` |
 | `--state-overlay` | `none`, `icons` - vypálí do obrazu indikátory stavu emulátoru ze značek stavu (viz níže) | `none` |
+| `--clock` | `nominal` (snímková frekvence a zvuk nahrávky, 50 nebo 60 snímků/s), `crystal` (snímková frekvence, tempo a výška tónů skutečného počítače, viz níže) | `nominal` |
 | `--dry-run` | jen vypíše příkaz ffmpeg | - |
 
 Příklady:
@@ -382,7 +418,36 @@ python3 videorec_export.py nahravka.cuts.json -o video.mp4 --transition card \
 # nahrávka "Live / tutorial": ikony stavu v pravém horním rohu
 python3 videorec_export.py nahravka.cuts.json -o video.mp4 --target 1080p \
     --state-overlay icons --font C:/Windows/Fonts/seguisym.ttf
+
+# tempo a výška tónů skutečného počítače (na MZ-800 50,036 snímku/s)
+python3 videorec_export.py nahravka.cuts.json -o video.mp4 --clock crystal
 ```
+
+**Tempo a výška tónů skutečného počítače** (`--clock crystal`): soubor AVI má
+50 nebo 60 snímků za sekundu, skutečný počítač ale běží podle krystalu
+50,036 (MZ-800, MZ-700 PAL) nebo 59,923 (MZ-1500, MZ-700 NTSC) snímku za
+sekundu. S `--clock crystal` má MP4 přesně tuto snímkovou frekvenci (zapsanou
+zlomkem 17734475/354432 nebo 3579545/59736), každý snímek nahrávky je v něm
+právě jednou a zvuk se přehraje o 0,073 % rychleji (PAL) nebo o 0,129 %
+pomaleji (NTSC) a převzorkuje zpět na 48 kHz. Tóny pak mají výšku skutečného
+počítače (proti `nominal` o 1,3 centu výš u PAL, o 2,2 centu níž u NTSC), video
+je o tolik kratší (delší) a obraz se zvukem zůstanou sladěné. Časy kapitol
+a místa přechodů se řídí novou časovou osou a přechody leží na celých snímcích nové
+snímkové frekvence: prolínačka překrývá celý počet snímků (500 ms = 25 snímků,
+140 ms = 7) a dvousekundová mezistřihová okna mají po 100 nebo 101 snímcích, aby
+série oken dodržela celkovou délku (n oken = n x 2 s zaokrouhleno na celý snímek);
+prolínačka kratší než půl snímku (pod asi 10 ms) je obyčejný střih.
+Takt skript vezme ze sidecaru (pole
+`real_clk_hz` a další, viz [Úprava `cuts.json` ručně](#úprava-cutsjson-ručně));
+u nahrávek ze starších verzí bez těchto polí ho určí podle platformy
+(`tv_system`; verze 1 až 3 jsou nahrávky z MZ-800) a vypíše to. Soubor AVI se
+nemění. MZ-800 se zapnutým bitem CKSW má kratší snímky (asi 50,75 za sekundu,
+výpočet); nahrávka drží časovou osu podle taktů, takže export hraje správným
+tempem a výškou, ale snímky, které se do nahrávky nedostaly (asi každý 70.),
+zůstanou vynechané. Naměřeno na nahrávkách v emulačním čase (MZ-800 s CKSW
+i bez něj, MZ-700 PAL a NTSC, MZ-1500): snímková frekvence zlomkem výše, stejné
+snímky jako v AVI, výška tónu do 0,001 centu od krystalu, zvuk proti obrazu
+stejně jako v AVI s rozdílem do 0,01 ms.
 
 **Indikátory stavu** (`--state-overlay icons`) se objeví v pravém horním rohu
 videa podle značek stavu, které emulátor při nahrávání uložil:
@@ -403,7 +468,8 @@ s `state_marks = none`) se exportují bez indikátorů a bez chyby. Texty
 indikátorů jsou anglicky.
 
 Typy přechodů: `cut` = tvrdý střih; `fade` = přes černou; `crossfade` = prolínačka
-(video se zkrátí o délku přechodu); `card` = 2 s černá karta s textem (video se
+(video se zkrátí o délku přechodu; prolínačka nejvýš půl snímku dlouhá, tj. do
+10 ms, je obyčejný střih; `fade` s délkou 0 ms také); `card` = 2 s černá karta s textem (video se
 prodlouží o 2 s). Segment, který je mezi dvěma měkkými přechody kratší než
 dvojnásobek délky přechodu, skript odmítne a navrhne kratší `--transition-ms`.
 
@@ -427,11 +493,17 @@ Skript upozorní, pokud je kapitol méně než 3 nebo je některá kratší než
 - Nahrávka nezahrnuje okno emulátoru, debugger ani oznámení.
 - Poměr stran `tv43` je přibližný [neověřeno]; výchozí `emulator` odpovídá
   zobrazení v okně emulátoru.
-- Videa jsou 50 snímků/s s přesnou frekvencí 50,000 (emulátor při 100 % běží
-  přesně 50 snímků za sekundu, skutečný MZ-800 asi 50,04); z MZ-700 NTSC
-  a MZ-1500 přesně 60 snímků/s (emulátor při 100 %).
-- Podle reality: zvuk a obraz sladěné v rámci jednoho snímku videa, po každé
-  pauze emulace asi 60 až 80 ms ticha (naměřeno, viz [Podle reality](#podle-reality)).
+- Videa jsou 50 snímků/s s přesnou frekvencí 50,000, z MZ-700 NTSC a MZ-1500
+  přesně 60 snímků/s. Emulátor při 100 % běží jako skutečný počítač asi 50,04
+  (59,92) snímku za sekundu a emulované snímky jdou do videa za sebou (v emulačním
+  čase vždy, podle reality při normální rychlosti), takže video běží o 0,07 %
+  pomaleji (MZ-700 NTSC a MZ-1500 o 0,13 % rychleji) než skutečnost a tóny v něm
+  zní o 1,3 centu níž (o 2,2 centu výš). Export s `--clock crystal` dává tempo
+  a výšku skutečného počítače (viz [Export do MP4](#export-do-mp4)); soubor AVI
+  zůstává 50 nebo 60 snímků/s.
+- Podle reality: zvuk a obraz sladěné zhruba v rámci jednoho snímku videa, na
+  začátku a po přepnutí z emulačního času asi 40 až 60 ms ticha (naměřeno, viz
+  [Podle reality](#podle-reality)).
 - Při nahrávání podle reality se může tón PSG občas asi na jeden snímek
   "zamrzne" na stálé úrovni (vlastnost zvukového výstupu emulátoru, týká se
   všech platforem s PSG); nahrávka v emulačním čase je čistá.

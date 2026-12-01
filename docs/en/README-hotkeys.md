@@ -2,6 +2,20 @@
 
 Global keyboard shortcuts available across the entire emulator window.
 
+The shortcuts work when the focus is in the emulator screen, in the debugger
+window or in a tool window (Memory Browser, Watch, Stack History, CPU
+Profiler and the other debugger windows, settings windows, Virtual
+Keyboard, Virtual CMT, Tape check, DSK Tools). In a tool window and in the debugger window they do not work while you type into a text
+field or while a menu, a drop-down list or a dialog is open. A window that
+has its own shortcut with the same combination handles it itself and the
+global shortcut is not performed: in the Events window `Alt + P` toggles the
+pause once, in the Breakpoints window `Alt + B` closes the window, in the
+Virtual CMT window `Alt + C` closes the window (and does not open it again)
+and `Alt + Up` / `Alt + Down` in its block table move the selected block
+(the emulation speed does not change). They do not work yet in the Memory
+Map, PCG editor (MZ-1500) (the single-character editor from the Memory
+Browser) and the MZ-700 device settings windows.
+
 ## Reset and general
 
 | Key                        | Action                                                                      |
@@ -151,6 +165,7 @@ window (e.g. `Alt + W` fixes aspect ratio, `Alt + Shift + W` toggles Watch).
 | `Alt + V`                  | Show / Hide Variables window                                                |
 | `Alt + I`                  | Show / Hide I/O Ports window                                                |
 | `Alt + E`                  | Show / Hide Memory Browser window                                           |
+| `Alt + Shift + E`          | Show / Hide Memory Search window                                            |
 | `Alt + Y`                  | Show / Hide Symbols window (NoICE / sdldz80 `.map` / sjasmplus `.sym`)      |
 | `Alt + Shift + R`          | Show / Hide CPU Registers window                                           |
 | `Alt + S`                  | Show / Hide Stack Monitor window                                            |
@@ -158,6 +173,50 @@ window (e.g. `Alt + W` fixes aspect ratio, `Alt + Shift + W` toggles Watch).
 | `Alt + Shift + H`          | Show / Hide Stack History window                                            |
 | `Alt + Shift + W`          | Show / Hide Watch window (user-defined memory watches)                      |
 | `Alt + Shift + P`          | Show / Hide CPU Profiler window                                             |
+
+Keys of the MZ-800 Debugger window itself work only while the window has the
+focus, no menu or dialog is open and `Alt` is not held (`Alt + F7` and
+`Alt + F8` stay Load Snapshot and Quick Save):
+
+| Key                        | Action                                                                      |
+|----------------------------|-----------------------------------------------------------------------------|
+| `F5` / `Ctrl + F5`         | Continue / Pause the emulation                                              |
+| `F8`                       | Step Over (in pause)                                                        |
+| `F7`                       | Step Into (in pause)                                                        |
+| `Shift + F7`               | Step Back: undo the last step (in pause, with the debug history or a replay)|
+| `F6`                       | Step Out: run to the return from the routine (in pause, Callstack Record on)|
+| `Shift + F8`               | Step Back Over: back before the call the machine stands after (with history)|
+| `Shift + F6`               | Step Back Out: back to the call of the current routine (with history)       |
+| `F4`                       | Run to the selected row (in pause)                                          |
+| `Shift + F4`               | Run back to the last pass of the selected row (in pause, with history)      |
+| `Shift + F5`               | Reverse Continue: back to the last breakpoint hit (in pause, with history)  |
+| `Ctrl + R`                 | Refresh the emulator screen                                                 |
+| `Esc`                      | Close the Debugger window (not while typing into a field or closing a menu) |
+
+With `Shift`, the step keys never run the forward action. A backward
+search (`Shift + F8`, `Shift + F6`, `Shift + F4`, `Shift + F5`) is
+cancelled by `Ctrl + F5`; the machine then goes back where it was.
+
+The same keys `F5` / `Ctrl + F5`, `F8`, `F7`, `F6`, `F4` also with `Shift` and `Esc` work under the
+same conditions in the Disassembly #2 to #5 windows; there `F4` runs to the
+selected row of that window and `Esc` closes that window. `Ctrl + R` works
+only in the Debugger window.
+
+Keys of the disassembly listing (the Debugger window and the Disassembly #2
+to #5 windows) work while the window has the focus anywhere (the listing,
+the history, the header, the slider), not while typing into the address
+field, not under an open menu or dialog and not with `Alt` held. For details
+see [`debugger/disassembly.md`](debugger/disassembly.md).
+
+| Key                        | Action                                                                      |
+|----------------------------|-----------------------------------------------------------------------------|
+| `Down` / `Up`              | Move the selection by one row (at the edge the content scrolls)             |
+| `Pg_Down`                  | The last visible row comes to the top                                       |
+| `Pg_Up`                    | Back where the listing was before `Pg_Down`, otherwise up by one page       |
+| `Home`, `Ctrl + Pg_Up`     | Go to address 0x0000                                                        |
+| `End`, `Ctrl + Pg_Down`    | Go to address 0xFFF0                                                        |
+| `Enter`                    | Open the Inline Assembler with the selected row                             |
+| `A B C D E H I J L N O P R S X` | Open the Inline Assembler with this first character (without `Ctrl` or `Win`) |
 
 ## Chip / hardware state windows
 
@@ -169,6 +228,7 @@ Per-chip "F1" state windows. Available only in builds with
 | `Alt + Shift + I`          | Show / Hide PPI 8255 State window                                           |
 | `Alt + Shift + C`          | Show / Hide CTC 8253 State window                                           |
 | `Alt + Shift + V`          | Show / Hide GDG State window                                                |
+| `Alt + Shift + X`          | Show / Hide PCG Editor window (MZ-1500 only)                                |
 | `Alt + Shift + Z`          | Show / Hide Z80 PIO State window (MZ-800 / MZ-1500 only)                    |
 | `Alt + Shift + G`          | Show / Hide PSG State window (MZ-800 / MZ-1500 only)                        |
 | `Alt + Shift + A`          | Show / Hide PSG Audio Scope window (MZ-800 / MZ-1500 only)                  |

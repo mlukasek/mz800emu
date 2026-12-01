@@ -118,16 +118,23 @@ vypnutý: nastavení změnit a přehrát znovu.
 
 ## Checkpointy, návrat a skok
 
-Při záznamu i přehrávání si emulátor drží checkpointy: každých 250
-snímků (na PAL 5 sekund) snapshot stroje v paměti, posledních 60 (5
-minut). Checkpoint zabere desítky kB; nabídka **Replay** ukazuje, kolik
-jich je a pro které snímky.
+Při záznamu i přehrávání si emulátor drží checkpointy: každých 50
+snímků (na PAL 1 sekunda) stav stroje v paměti. Části paměti, které se od
+předchozího checkpointu nezměnily, checkpoint nekopíruje, jen sdílí:
+první checkpoint s MemExt zabere kolem 2 MB, další podle toho, kolik se
+v paměti a v obraze změnilo (v našich zkouškách 70 až 550 kB). Drží se
+nejvýš 60 checkpointů a 64 MB. Když by jich bylo víc, starší se ředí:
+16 nejnovějších zůstává po jednom intervalu, dál do minulosti jsou stále
+řidší a první checkpoint záznamu zůstává, takže návrat i skok sahají
+daleko do minulosti. Nabídka **Replay** ukazuje, kolik checkpointů je,
+pro které snímky a kolik zabírají.
 
 | Akce | Menu / klávesa | MCP |
 |------|----------------|-----|
 | Návrat při záznamu | **Replay -> Rewind**, `Alt + Shift + J` | `emu_replay_rewind` |
 | Návrat při přehrávání | **Replay -> Rewind**, `Alt + Shift + J` | `emu_replay_rewind` |
 | Skok na snímek při přehrávání | **Replay -> Seek...** | `emu_replay_seek` |
+| Krok zpět po jednotlivých instrukcích při přehrávání | **Step Back** v okně Debugger, `Shift + F7` | `emu_step_back` |
 | Skok na čas nebo instrukci při přehrávání | - | `emu_replay_goto` |
 
 **Návrat při záznamu** vrátí stroj na předchozí checkpoint a zahodí vše,
@@ -170,18 +177,150 @@ Checkpointy jsou jen v paměti, ne v souboru záznamu. Záznam přehrávaný
 v novém procesu si během přehrávání sbírá vlastní; skok před první z nich
 začne od začátku.
 
-Interval a počet jsou v sekci `[REPLAY]` konfigurace (čísla jsou tam
-šestnáctková jako všude v konfiguračním souboru):
+Interval, počet a paměť jsou v sekci `[REPLAY]` konfigurace (čísla
+jsou tam šestnáctková jako všude v konfiguračním souboru; paměť v MB):
 
 ```
 [REPLAY]
-checkpoint_interval = 0xFA
+checkpoint_interval = 0x32
 checkpoint_count = 0x3C
+checkpoint_budget_mb = 0x40
 ```
 
-`checkpoint_interval = 0` checkpointy vypne. Přes MCP jdou obě hodnoty
+`checkpoint_interval = 0` checkpointy vypne, `checkpoint_budget_mb = 0`
+paměť nehlídá (platí jen strop počtu). Přes MCP jdou všechny tři hodnoty
 nastavit pro jeden záznam nebo přehrávání (`checkpoint_interval`,
-`checkpoint_count` u `emu_replay_record_start` a `emu_replay_play`).
+`checkpoint_count`, `checkpoint_budget_mb` u `emu_replay_record_start`
+a `emu_replay_play`).
+
+## Krok zpět
+
+Debugger umí kroky vracet: **Step Back** v liště okna Debugger (vedle Step
+Into) nebo `Shift + F7`, v pauze. Funguje při běžném ladění s otevřeným
+debuggerem (viz Historie kroku zpět níže) i při přehrávání záznamu
+vstupů. Jeden krok zpět
+vrátí přesně to, co udělal jeden Step Into (jednu instrukci, jedno
+opakování LDIR a podobných instrukcí, 4 T v HALT, i s přerušením přijatým
+hned za ní); po N krocích zpět a N krocích vpřed je stroj ve stejném stavu
+jako předtím. Emulátor se vrátí na nejbližší checkpoint před cílem
+a dohraje na něj nejvyšší rychlostí; breakpointy ho nezastaví a jejich akce
+se neprovedou.
+
+- Tlačítko je zakázané, když historie neběží (je vypnutá, jsou nastavené
+  Freeze Bytes, pracuje plotter, nahrává se záznam vstupů) a nepřehrává se
+  žádný záznam, nebo když se přehrávání odchýlilo (změnou stroje během
+  přehrávání); bublina řekne proč. Na začátku historie se není kam vrátit.
+- Krok zpět z první instrukce obsluhy přerušení se vrátí před instrukci,
+  za kterou přerušení přišlo.
+- Po kroku zpět začne historie instrukcí i historie zásobníku prázdná
+  a plní se dalším krokováním. Zásobník volání (Callstack) ukáže po kroku
+  zpět totéž co při kroku vpřed na stejné místo, pokud byl zapnutý už
+  při přehrávání toho místa; jinak ukáže jen volání od skoku.
+- První krok zpět po běhu dohrává od nejbližšího checkpointu (s výchozím
+  intervalem nejvýš 1 sekundu emulace, v našich zkouškách do 30 ms)
+  a cestou si těsně před cílem uloží krátký checkpoint. Další kroky zpět
+  dohrávají jen od něj a trvají kolem 1 ms.
+
+### Zpětný Step Over, Step Out a Run to Cursor
+
+Kromě kroku zpět o instrukci umí Debugger i zrcadla ostatních krokovacích
+příkazů (klávesy v okně Debugger a nabídka pod šipkou vedle tlačítka Step
+Back, v pauze, s historií nebo při přehrávání):
+
+- **Shift + F8, zpětný Step Over:** stojí-li stroj hned za návratem
+  z podprogramu, vrátí se na instrukci CALL nebo RST, která ho zavolala (za
+  návratem z obsluhy přerušení na instrukci, po které se přerušení přijalo);
+  stojí-li hned za smyčkou DJNZ nebo blokovou instrukcí (LDIR a podobné),
+  vrátí se na její první provedení v této řadě. Jinak je to obyčejný krok
+  zpět.
+- **Shift + F6, zpětný Step Out:** vrátí se na volání rutiny, ve které stroj
+  stojí (v obsluze přerušení na přerušenou instrukci).
+- **Shift + F4, zpětný Run to Cursor:** vrátí se na poslední průchod
+  vybraným řádkem výpisu.
+
+Emulátor kvůli tomu prochází historii po úsecích od nejbližšího
+checkpointu směrem do minulosti, nejvýš 500 snímků (10 sekund emulace);
+pak dojede na nalezené místo. Pravidla se řídí ukazatelem zásobníku SP,
+takže program, který přepíná zásobníky nebo si upravuje návratové adresy,
+je může obelstít: zpětný Step Over pak udělá obyčejný krok zpět, ostatní
+nechají stroj, kde byl. Dlouhé hledání zruší Ctrl + F5 (stroj se vrátí, kde
+byl). F6 je dopředný Step Out (běh do návratu z rutiny); potřebuje zapnutý
+záznam zásobníku volání (Record v okně Callstack).
+
+### Reverse Continue: zpět k breakpointu
+
+**Shift + F5** v okně Debugger (nebo Reverse Continue v nabídce vedle
+tlačítka Step Back; v pauze, s historií nebo při přehrávání)
+vrátí stroj k poslednímu zásahu povoleného breakpointu před aktuálním
+bodem: breakpoint na adrese přistane na hranici před instrukcí na té
+adrese, hlídání čtení nebo zápisu paměti a portu před instrukcí, která
+k adrese přistoupila (krok vpřed přístup provede), breakpoint na přerušení
+před instrukcí, po které se přerušení přijalo. Zásah přesně v bodě, kde
+stroj stojí, se nepočítá, takže opakované Shift + F5 jde po zásazích
+dozadu.
+
+Breakpointy se při hledání vyhodnocují tiše: jejich akce se neprovedou,
+počet zásahů, `skip_count`, `hit_count`, hrany a proměnné se nemění;
+`skip_count` a `hit_count` se v běhu zpět neuplatňují (zásah je každé
+splnění podmínky). Breakpointy na HW událost a na signál přerušení se
+v běhu zpět nevyhodnocují. Hledá se nejvýš 3000 snímků (60 sekund
+emulace); bez zásahu zůstane stroj, kde byl, a když hledání dojde na
+začátek historie, stroj zůstane tam. Ctrl + F5 hledání zruší.
+
+### Historie kroku zpět při běžném ladění
+
+Když je otevřený debugger, emulátor si na pozadí pamatuje vstupy
+(klávesnici, joystick, reset, autotype, ovládání kazety a zápisy debuggeru
+na hranici snímku) a ukládá checkpointy, stejně jako při záznamu vstupů,
+ale jen v paměti a bez souboru. Díky tomu jde vracet kroky i bez
+záznamu. Historii zapnete a vypnete v nabídce **Replay -> Step-Back
+History** (Off, While debugging, Always) nebo v okně Replay Control.
+Volba se uloží do sekce `[REPLAY]` konfigurace, kde jsou i další
+nastavení:
+
+```
+[REPLAY]
+history = DEBUGGER
+history_budget_mb = 0x40
+history_interval = 0x32
+```
+
+`history = DEBUGGER` (výchozí) znamená, že historie běží, když je debugger
+aktivní; `ALWAYS` vždy, `OFF` nikdy. `history_budget_mb` je paměť
+checkpointů v MB (výchozí 64), `history_interval` snímky mezi checkpointy
+(výchozí 50).
+
+Historie nic nezakazuje. Zápis do paměti nebo registrů z debuggeru
+v pauze mezi hranicemi snímků (například po kroku nebo na breakpointu)
+historii nepřeruší: krok zpět přes něj vrátí stroj do stavu před zápisem
+a krok vpřed nebo rozběh přes to místo zápis zopakuje. Několik zápisů
+v jedné pauze se počítá jako jeden. Co se zopakovat nedá, historii ukončí
+a od toho místa začne nová; krok zpět přes takové místo nejde. Historii
+ukončí: zásah do zařízení a médií, změna nastavení,
+načtení snapshotu, akce breakpointu `poke` a `set`, zápis programu na
+disketu, Quick Disk nebo disk IDE8, začátek nahrávání na kazetu do
+souboru, reset v pauze, zápis na SD kartu Unicardu, do adresáře
+virtuálního Quick Disku a výstup tiskárny do souboru. Zápis za běhu
+emulace a v pauze na hranici snímku (po běhu na počet snímků) se
+zapamatuje a krok zpět ho zopakuje, stejně jako reset za běhu. Dokud jsou
+nastavené Freeze Bytes nebo pracuje plotter, historie neběží. Při záznamu
+nebo přehrávání záznamu vstupů má přednost záznam; historie začne znovu
+po jeho konci.
+
+Po kroku zpět je stroj v minulosti: přehrává se z historie a živá
+klávesnice a joystick se ignorují. Okno Debugger to ukazuje pruhem pod
+lištou ikon: "In the past", kolik snímků a taktů zbývá do konce historie,
+a dvě tlačítka. **Go to end** vrátí stroj na konec historie (zůstane
+v pauze), **Resume live here** zahodí historii za tímto místem a odtud se
+pokračuje živě. Rozběh emulace (Continue) dohraje do místa, odkud jste se
+vraceli, a pokračuje živě. Zásah v minulosti (zápis do paměti, reset
+a podobně) zahodí historii za tímto místem a od něj se pokračuje živě;
+historie před ním zůstává (i před zápisem do paměti nebo registrů v pauze
+se pak dá vrátit). Oznámení v hlavním okně řekne, že se historie
+zahodila (u zásahu, který historii přeruší celou, i proč).
+
+Hodiny Unicardu běží při historii od času hostitele při jejím začátku
+plus emulovaný čas (jako při záznamu) a joystick se čte jednou za snímek.
 
 ## Okno Replay Control
 
@@ -193,6 +332,25 @@ tlačítka spustí záznam nebo přehrávání, ukončí ho a vrátí na checkpo
 pole Seek přesune přehrávání na snímek. Klávesy jsou vypsané vedle
 tlačítek. Okno, které bylo otevřené, se po novém spuštění emulátoru
 otevře znovu.
+
+Oddíl **Step-Back History** ukazuje historii kroku zpět: volbu History
+(Off, While debugging, Always), stav (běží, v minulosti, vypnuto a proč,
+čeká na konec autotype nebo nahrávání), od čeho historie začala (zapnutí
+nebo důvod posledního přerušení), její délku, paměť checkpointů proti
+rozpočtu a počet přerušení. Tlačítka Go to end a Resume live here dělají
+totéž co v okně Debugger.
+
+Pod nimi je **časová osa** historie: pruh od jejího začátku po konec,
+modře úsek, ve kterém stroj právě je, jantarovou čárkou místa zápisů
+v pauze, trojúhelníkem záložky a svislou čarou poloha stroje. Klik nebo
+tažení čáry (v pauze) přesune stroj na vybraný krok. **Záložky**: pole
+pro jméno a Add Bookmark pojmenují aktuální polohu; Go na ni vrátí,
+Delete ji smaže (záložka v historii, kterou něco přerušilo, je šedá
+a skočit na ni nejde). **Back to Previous Position** vrátí stroj tam, kde
+byl před posledním krokem zpět, zpětným hledáním, skokem nebo záložkou
+(číslo v závorce je, kolikrát to jde). Výsledek zpětného hledání, které
+nic nenašlo, a výsledek dotazu na poslední zápis ohlásí oznámení
+v hlavním okně.
 
 ## Média
 

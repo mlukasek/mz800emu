@@ -144,10 +144,28 @@ recording.
 
 ### Real time
 
-The recording follows the clock on the wall: 50 times per second (60 times on
-the MZ-700 NTSC and MZ-1500) it takes the picture that was last shown on the
-screen, and the sound that went to the speakers. It is meant for tutorials and live sessions, where the viewer should
-see what you saw - including pauses, speed-up and work in the debugger.
+The recording follows the clock on the wall: it writes the picture that went to
+the screen and the sound that went to the speakers, at the pace of the emulation
+at 100 % (like the real computer, about 50.04 frames per second, about 59.92 on
+the MZ-700 NTSC and MZ-1500). At normal speed the emulated frames therefore
+follow one another in the video without repeats or gaps, even though the
+emulator finishes them unevenly. A frame is repeated or left out only where the
+emulation really drifts away from the clock on the wall: a pause, a speed other
+than 100 %, the computer stalling or being unable to keep up with the
+emulation (the recording then tries to repeat frames one at a time and spread
+them evenly). At the start of the recording and after a switch from emulated
+time the first picture is repeated two or three times and one frame may be left
+out right after that; after an emulation pause with the Skip setting and after a
+recording pause the video continues without repeats (measured without a window
+on the MZ-800). At the end of the recording the last emulated frames that have
+no sound yet are left out: usually at most two, up to four on the MZ-800 with the
+CKSW bit set. On the
+MZ-800 with the CKSW bit set (shortened lines) the frames are about 1/70
+shorter, so about every 70th frame is left out. In a very long recording a
+single frame may also occasionally be repeated or left out, because the clock
+of the sound card does not run exactly like the clock of the computer. It is meant for tutorials and
+live sessions, where the viewer should see what you saw - including pauses,
+speed-up and work in the debugger.
 
 - **Emulation pause** is recorded according to the **Emulation paused** setting:
   *Skip* (default; nothing is written during the pause, the video continues
@@ -185,17 +203,21 @@ a speed change, a snapshot load or a pause gets no marker - it stays only as
 a state mark in `cuts.json`. If you do not want these chapters, uncheck
 **Automatic markers** or delete them from `cuts.json`.
 
-Measured properties of real time (two test programs, one to three measurements per
-variant; 60 frames per second in the window was measured only on the MZ-1500,
-the MZ-700 NTSC only without a window, so take them as an indication, not a
-guarantee):
+Measured properties of real time (MZ-800 and MZ-1500, three recordings per
+variant, on one computer and its sound card; the MZ-700 was not measured, so
+take them as an indication, not a guarantee):
 
-- Sound and picture are aligned to within one video frame: the mean offset of
-  the sound against the picture was from -15 ms (sound early) to +12 ms (sound
-  late) at both 50 and 60 frames per second; individual points differ by up to
-  one video frame.
-- After each emulation pause the sound starts again with about 60 to 80 ms of
-  silence (about 4 video frames; measured on the MZ-800).
+- Sound and picture are aligned to roughly one video frame. Measured with a
+  program that changes the picture and starts a tone at the same moment, as the
+  offset of the sound against the picture compared with a recording in emulated
+  time: MZ-800 without a window -20 ms (sound early), in a window with the sound
+  card +7 to +8 ms (sound late); MZ-1500 without a window -3 to -6 ms, in a
+  window +10 to +14 ms. Individual points of a recording differ from the mean by
+  at most about half a frame.
+- At the start of a recording and after switching from emulated time back to
+  real time the sound starts with about 40 to 60 ms of silence (2 to 3 video
+  frames); after an emulation pause with the Skip setting the sound continues
+  without silence (measured without a window on the MZ-800).
 - The recording contains exactly the sound that went to the speakers. It can
   therefore also contain a property of the emulator sound output: a PSG tone
   sometimes "freezes" at a constant level for about one frame (measured on the
@@ -248,8 +270,18 @@ recording, except the time base, which switches immediately when you change it
 and press OK).
 Numbers in the configuration file are **hexadecimal**, the way the emulator writes
 them (`transition_ms = 0x1f4` means 500 ms); a value without the `0x` prefix is
-read as hexadecimal too (`transition_ms = 500` would mean 1280 ms). Preferably
-change the values in the Settings dialog.
+read as hexadecimal too (`transition_ms = 500` would mean 1280 ms). A value the
+emulator cannot use (not a hexadecimal number, or out of range) keeps the default
+and is reported by a `WARNING: config file ...` line on the console (on Windows
+start the emulator with `--console`). Preferably change the values in the Settings
+dialog.
+
+The Settings dialog has three tabs: **General** (output folder, sound, retake
+and markers), **Transitions** and **Time base** (presets, the time base and
+the real time mode). All of them edit the same working copy; it is saved only
+by **OK** (or Enter), while **Cancel**, Esc and the close button discard it.
+The rows of the Time base tab have short labels, the full wording is in the
+tooltip.
 
 | Setting | INI key | Meaning |
 |---------|---------|---------|
@@ -257,20 +289,20 @@ change the values in the Settings dialog.
 | Audio sample rate | `audio_rate` | 48,000 Hz (default, in INI `0xbb80`) or 44,100 Hz (`0xac44`). |
 | Retake mode | `retake_mode` | `0x00` = Off, `0x01` = Discard frames (default), `0x02` = Keep as cut. |
 | Default transition | `default_transition` | Default transition at segment boundaries: `cut`, `fade` (default), `crossfade`, `card`. |
-| Transition length [ms] | `transition_ms` | Transition length in ms (0 to 5000, default 500 = `0x1f4`). |
+| Transition length (ms) | `transition_ms` | Transition length in ms (0 to 5000, default 500 = `0x1f4`). |
 | - | `keyframe_interval` | Keyframe interval in frames (1 to 3000, default 250 = `0xfa`). INI file only. |
 | Time base | `timebase` | `emulated` (default) or `realtime`. Also switched by `Alt + U`. |
-| Emulation paused (real time) | `realtime_pause` | `skip` (default), `freeze` (frozen picture and silence), `freeze_capped` (frozen picture, at most the limit). |
-| Frozen pause limit [s] | `realtime_pause_cap_s` | 1 to 60 s, default 3 (`0x03`); used with `freeze_capped`. |
-| Speed other than normal (real time) | `realtime_speed` | `as_seen` (default) or `emulated_when_fast` (switch to emulated time). |
-| Sound when faster than normal (real time) | `realtime_turbo_audio` | `as_heard` (default), `silence`, `attenuate` (-12 dB). Used with `as_seen`. |
-| Record debugger steps (real time) | `record_debugger_steps` | `0` = leave debugger stepping out (default), `1` = record it as a frozen picture. |
+| Emulation paused | `realtime_pause` | `skip` (default), `freeze` (frozen picture and silence), `freeze_capped` (frozen picture, at most the limit). |
+| Frozen pause limit (s) | `realtime_pause_cap_s` | 1 to 60 s, default 3 (`0x03`); used with `freeze_capped`. |
+| Other speed | `realtime_speed` | `as_seen` (default) or `emulated_when_fast` (switch to emulated time). |
+| Sound when faster | `realtime_turbo_audio` | `as_heard` (default), `silence`, `attenuate` (-12 dB). Used with `as_seen`. |
+| Record debugger steps | `record_debugger_steps` | `0` = leave debugger stepping out (default), `1` = record it as a frozen picture. |
 | Save state marks for export | `state_marks` | `sidecar` (default; state marks into `cuts.json`) or `none`. |
 | Automatic markers | `auto_markers` | `1` = on (default), `0` = off. |
 
 ### Presets
 
-The **Preset** buttons in the Settings dialog set several values at once; you
+The **Preset** switch in the Settings dialog (tab Time base) sets several values at once; you
 can then change any of them individually. The dialog shows which preset the
 current settings match (or "custom").
 
@@ -310,6 +342,8 @@ quickly changing picture may produce a larger file [unverified].
   "framebuffer_width": 928, "framebuffer_height": 288,
   "canvas": { "x": 154, "y": 46, "width": 640, "height": 200 },
   "fps_num": 50, "fps_den": 1,
+  "gdg_clk_hz": 17721600, "ticks_per_frame": 354432,
+  "real_clk_hz": 17734475, "frames_per_sec_real_num": 17734475, "frames_per_sec_real_den": 354432,
   "audio_rate": 48000, "default_transition": "fade", "transition_ms": 500,
   "parts":    [ { "file": "x.avi", "first_frame": 0 } ],
   "segments": [ { "start": 0, "end": 1500, "transition_in": "none" },
@@ -336,6 +370,14 @@ quickly changing picture may produce a larger file [unverified].
   `fps_num`, `fps_den`: platform (`mz700`, `mz800`, `mz1500`), TV standard
   (`pal`, `ntsc`), size of the emulator picture, the picture area inside it (for
   the `canvas` crop) and the frame rate. Do not change them.
+- `gdg_clk_hz`, `ticks_per_frame`, `real_clk_hz`, `frames_per_sec_real_num`,
+  `frames_per_sec_real_den`: clock of the recording for an export with
+  `--clock crystal` (see [Export to MP4](#export-to-mp4)): the nominal clock of
+  the AVI time axis (`ticks_per_frame` x `fps_num` / `fps_den`), the clock
+  ticks of one frame, the crystal of the real computer and its frame rate as a
+  fraction (crystal / ticks per frame). Recordings from older versions do not
+  have them; the export then takes the clock from the platform. Do not change
+  them.
 - Recordings from an older emulator version have `"version": 1` (928x288
   without doubled lines), `"version": 2` (no `events`) or `"version": 3` (no
   platform description); they are always MZ-800 recordings. The export script
@@ -355,7 +397,8 @@ python3 videorec_export.py recording.cuts.json -o video.mp4
 ```
 
 The output is H.264 (High, yuv420p, BT.709), AAC 48 kHz, at the frame rate of
-the recording (50 frames/s, 60 frames/s from the MZ-700 NTSC and MZ-1500), and a
+the recording (50 frames/s, 60 frames/s from the MZ-700 NTSC and MZ-1500; with
+`--clock crystal` the frame rate of the real computer, see below), and a
 chapters file `video.chapters.txt` in the YouTube description format. The picture
 is scaled by an integer factor using nearest neighbour (sharp pixels) and padded
 with black borders to the target resolution.
@@ -373,6 +416,7 @@ Options:
 | `--font` | TTF font file; required with `--card-text` | - |
 | `--crf` | H.264 quality (lower = better) | `12` |
 | `--state-overlay` | `none`, `icons` - burn emulator state indicators from the state marks into the picture (see below) | `none` |
+| `--clock` | `nominal` (frame rate and sound of the recording, 50 or 60 frames/s), `crystal` (frame rate, tempo and pitch of the real computer, see below) | `nominal` |
 | `--dry-run` | only print the ffmpeg command | - |
 
 Examples:
@@ -394,7 +438,38 @@ python3 videorec_export.py recording.cuts.json -o video.mp4 --transition card \
 # Live / tutorial recording: state icons in the top right corner
 python3 videorec_export.py recording.cuts.json -o video.mp4 --target 1080p \
     --state-overlay icons --font C:/Windows/Fonts/seguisym.ttf
+
+# tempo and pitch of the real computer (50.036 frames/s on the MZ-800)
+python3 videorec_export.py recording.cuts.json -o video.mp4 --clock crystal
 ```
+
+**Tempo and pitch of the real computer** (`--clock crystal`): the AVI file has
+50 or 60 frames per second, but a real computer runs from its crystal at
+50.036 (MZ-800, MZ-700 PAL) or 59.923 (MZ-1500, MZ-700 NTSC) frames per second.
+With `--clock crystal` the MP4 has exactly that frame rate (written as the
+fraction 17734475/354432 or 3579545/59736), every frame of the recording is in
+it exactly once, and the sound is played 0.073 % faster (PAL) or 0.129 % slower
+(NTSC) and resampled back to 48 kHz. Tones then have the pitch of the real
+computer (1.3 cents higher on PAL, 2.2 cents lower on NTSC than with `nominal`),
+the video is correspondingly shorter (longer), and picture and sound stay in
+sync. Chapter times and transition positions follow the new time base, and
+the transitions lie on whole frames of the new frame rate: a crossfade overlaps a
+whole number of frames (500 ms = 25 frames, 140 ms = 7) and the 2 s title cards
+have 100 or 101 frames each, so that a series of cards keeps the total length
+(n cards = n x 2 s rounded to a whole frame); a crossfade shorter than half a
+frame (below about 10 ms) becomes a plain cut. The
+clock comes from the sidecar (`real_clk_hz` and other fields, see
+[Editing `cuts.json` by hand](#editing-cutsjson-by-hand)); for recordings from
+older versions without these fields the script takes it from the platform
+(`tv_system`; versions 1 to 3 are MZ-800 recordings) and says so. The AVI file
+itself does not change. On the MZ-800 with the CKSW bit set the frames of the
+computer are shorter (about 50.75 per second, calculated); the recording keeps
+the time axis of the clock ticks, so the export plays at the right tempo and
+pitch, but the frames left out of the recording (about every 70th) stay left
+out. Measured on recordings in emulated time (MZ-800 with and without CKSW,
+MZ-700 PAL and NTSC, MZ-1500): frame rate as the fraction above, the same
+frames as in the AVI, pitch within 0.001 cent of the crystal, sound against
+picture the same as in the AVI to within 0.01 ms.
 
 **State indicators** (`--state-overlay icons`) appear in the top right corner
 of the video, according to the state marks the emulator saved during recording:
@@ -416,7 +491,8 @@ them the script stops with an explanation. Recordings without state marks
 exported without indicators and without an error.
 
 Transition types: `cut` = hard cut; `fade` = through black; `crossfade` = dissolve
-(the video gets shorter by the transition length); `card` = a 2 s black card with
+(the video gets shorter by the transition length; a crossfade of at most half a
+frame, i.e. up to 10 ms, is a plain cut, and so is `fade` with 0 ms); `card` = a 2 s black card with
 text (the video gets longer by 2 s). A segment between two soft transitions that is
 shorter than twice the transition length is rejected by the script, which suggests
 a shorter `--transition-ms`.
@@ -442,11 +518,18 @@ than 10 s (YouTube may not accept such chapters [unverified]).
 - The recording does not include the emulator window, debugger or notifications.
 - The `tv43` aspect ratio is approximate [unverified]; the default `emulator`
   matches the display in the emulator window.
-- Videos are 50 frames/s with an exact rate of 50.000 (the emulator at 100 % runs
-  exactly 50 frames per second, a real MZ-800 about 50.04); from the MZ-700 NTSC
-  and MZ-1500 exactly 60 frames/s (the emulator at 100 %).
-- Real time: sound and picture aligned to within one video frame, about 60 to
-  80 ms of silence after each emulation pause (measured, see [Real time](#real-time)).
+- Videos are 50 frames/s with an exact rate of 50.000, from the MZ-700 NTSC and
+  MZ-1500 exactly 60 frames/s. At 100 % the emulator runs like the real computer
+  at about 50.04 (59.92) frames per second and the emulated frames go into the
+  video one after another (always in emulated time, at normal speed in real
+  time), so the video runs 0.07 % slower (0.13 % faster on the MZ-700 NTSC and
+  MZ-1500) than reality and tones in it sound 1.3 cents lower (2.2 cents
+  higher). An export with `--clock crystal` gives the tempo and pitch of the
+  real computer (see [Export to MP4](#export-to-mp4)); the AVI file stays at
+  50 or 60 frames/s.
+- Real time: sound and picture aligned to roughly one video frame, about 40 to
+  60 ms of silence at the start and after a switch from emulated time (measured,
+  see [Real time](#real-time)).
 - In real-time recordings a PSG tone can sometimes "freeze" at a constant level
   for about one frame (a property of the emulator sound output, affects all
   platforms with a PSG); recordings in emulated time are clean.

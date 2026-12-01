@@ -633,8 +633,67 @@ void callstack_on_nmi_accept ( uint16_t pc_before_nmi )
  * Lifecycle (activation, reset)
  * ============================================================================ */
 
+/** @brief 1 = stínový zásobník je po skoku v čase neúplný (callstack_mark_partial()). */
+static gint s_callstack_partial = 0;
+
+
+void callstack_mark_partial ( void )
+{
+    callstack_reset ( );
+    g_atomic_int_set ( &s_callstack_partial, 1 );
+}
+
+
+bool callstack_is_partial ( void )
+{
+    return g_atomic_int_get ( &s_callstack_partial ) != 0;
+}
+
+
+/**
+ * @brief Kopie stínového zásobníku (callstack_state_save()).
+ *
+ * @invariant 0 <= `depth` <= CALLSTACK_MAX_DEPTH; `frames` má `depth` položek.
+ */
+struct st_CALLSTACK_STATE {
+    int depth;                     /**< Hloubka v okamžiku kopie. */
+    bool partial;                  /**< Příznak neúplnosti v okamžiku kopie. */
+    st_CALLSTACK_ENTRY frames[];   /**< Rámce 0 .. depth - 1 (0 = nejstarší). */
+};
+
+
+st_CALLSTACK_STATE *callstack_state_save ( size_t *out_bytes )
+{
+    if ( out_bytes ) *out_bytes = 0;
+    if ( !g_callstack_active ) return NULL;
+    size_t bytes = sizeof ( st_CALLSTACK_STATE ) + ( size_t ) g_depth * sizeof ( st_CALLSTACK_ENTRY );
+    st_CALLSTACK_STATE *s = g_malloc ( bytes );
+    s->depth = g_depth;
+    s->partial = callstack_is_partial ( );
+    if ( g_depth ) memcpy ( s->frames, g_shadow, ( size_t ) g_depth * sizeof ( st_CALLSTACK_ENTRY ) );
+    if ( out_bytes ) *out_bytes = bytes;
+    return s;
+}
+
+
+void callstack_state_restore ( const st_CALLSTACK_STATE *s )
+{
+    if ( !s ) return;
+    g_depth = s->depth;
+    if ( g_depth ) memcpy ( g_shadow, s->frames, ( size_t ) g_depth * sizeof ( st_CALLSTACK_ENTRY ) );
+    g_atomic_int_set ( &s_callstack_partial, s->partial ? 1 : 0 );
+}
+
+
+void callstack_state_free ( st_CALLSTACK_STATE *s )
+{
+    g_free ( s );
+}
+
+
 void callstack_reset ( void )
 {
+    g_atomic_int_set ( &s_callstack_partial, 0 );
     g_depth = 0;
     g_stats.max_depth_reached = 0;
     g_stats.divergence_count  = 0;

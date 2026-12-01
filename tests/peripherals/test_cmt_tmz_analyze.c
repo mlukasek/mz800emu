@@ -35,6 +35,7 @@
  */
 
 #include "mztest.h"
+#include "mztest_tmpdir.h"
 #include <glib.h>
 #include <glib/gstdio.h>
 #include <math.h>
@@ -50,6 +51,7 @@
 #include "hw-generic/cmt/cmt_tmz_record.h"
 #include "hw-generic/gdg/gdg.h"
 #include "hw-generic/gdg/gdgclk.h"
+#include "hw-generic/cmt/cmt_clock.h"
 #include "libs/tzx/tzx.h"
 #include "libs/tmz/tmz.h"
 #include "libs/tmz/tmz_blocks.h"
@@ -344,7 +346,8 @@ static void open_tape_ex(en_AN_TAPE variant, const st_TZX_BLOCK *raw_override)
     TEST_ASSERT_EQUAL_INT(TZX_OK, tzx_save(&h, f));
     g_free(s_path);
     gchar *name = g_strdup_printf("mztest_cmt_analyze_%u.tmz", (unsigned)g_random_int());
-    s_path = g_build_filename(g_get_tmp_dir(), name, NULL);
+    /* společný adresář procesu: předchozí soubor se nemaže, uklidí ho mztest_tmpdir_finish() */
+    s_path = g_build_filename(mztest_tmpdir_shared("mztest_cmt_analyze_XXXXXX"), name, NULL);
     g_free(name);
     TEST_ASSERT_TRUE(g_file_set_contents(s_path, (const gchar *)h.spec.memspec.ptr, (gssize)h.spec.memspec.size, NULL));
     generic_driver_close(&h);
@@ -480,12 +483,12 @@ static uint16_t block_pause(int id)
     return sp.pause_ms;
 }
 
-/** @brief Délka bloku pásky v µs přehráním playerem při GDGCLK_BASE (včetně pauzy). */
+/** @brief Délka bloku pásky v µs přehráním playerem při CMT_STREAM_RATE (včetně pauzy). */
 static double block_length_us(int id)
 {
     st_TMZ_PLAYER_CONFIG cfg;
     tmz_player_config_init(&cfg);
-    cfg.sample_rate = GDGCLK_BASE;
+    cfg.sample_rate = CMT_STREAM_RATE;
     cfg.stream_type = CMT_STREAM_TYPE_VSTREAM;
     en_TMZ_PLAYER_ERROR perr = TMZ_PLAYER_OK;
     st_CMT_STREAM *s = tmz_player_play_block(&cmttmz_get_file()->blocks[id], &cfg, &perr);
@@ -2099,5 +2102,5 @@ int main(int argc, char *argv[])
 
     int result = UNITY_END();
     mztest_teardown();
-    return result;
+    return mztest_tmpdir_finish(result);
 }

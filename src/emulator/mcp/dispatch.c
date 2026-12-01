@@ -50,6 +50,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <time.h>
+#include <sys/stat.h>
 #ifdef _WIN32
 #include <io.h>      /* _close na Windows */
 #define close _close
@@ -197,6 +199,7 @@ en_DBGAPI_SUBMIT_STATUS dbgapi_ui_submit_cmd_sync_watched(st_DBGAPI_CMDRQ_QUEUE 
 #include "../debugger/dbgapi_ui.h"
 #include "../debugger/dbgapi_cmd_props.h"
 #include "../emulator.h"      /* EMULATOR_TEST_PAUSED, emulator_pause */
+#include "../cfgmain.h"       /* cfgmain_ui_call: čtení prvků konfigurace UI na vlákně UI */
 #endif
 
 /* Záznam a přehrání vstupů (replay_*): v test buildu náhrada ve stubu. */
@@ -219,6 +222,18 @@ en_DBGAPI_SUBMIT_STATUS dbgapi_ui_submit_cmd_sync_watched(st_DBGAPI_CMDRQ_QUEUE 
  * 10 s dává rezervu a zároveň nezablokuje klienta natrvalo.
  */
 #define MCP_DISPATCH_DBGAPI_TIMEOUT_MS 10000
+
+/**
+ * @brief Limit (ms) čekání, než hlavní vlákno vyzvedne požadavek cfgmain_ui_call().
+ *
+ * Hlavní vlákno požadavky vyřizuje při zpracování událostí SDL (s oknem
+ * každý snímek, bez okna nejpozději po 20 ms; změřeno do 2 ms). Limit je
+ * kratší než MCP_DISPATCH_DBGAPI_TIMEOUT_MS: hlavní vlákno smí na vlákno
+ * požadavku MCP čekat (zastavení TCP serveru z menu), limit takové
+ * vzájemné čekání ukončí. Po limitu se požadavek nevykoná a příkaz skončí
+ * chybou.
+ */
+#define MCP_DISPATCH_UI_CALL_TIMEOUT_MS 2000
 
 /**
  * @brief Dodatečný limit (ms) pro dokončení příkazu, který emu vlákno už
@@ -459,6 +474,25 @@ static en_MCP_DISPATCH_RESULT _handle_machine_hash(const st_JSONL_MESSAGE *req,
 /* dev-api (D1) - volitelná zařízení devbus */
 static en_MCP_DISPATCH_RESULT _handle_get_devices(const st_JSONL_MESSAGE *req,
                                                   char **out_response);
+/* step-back E1 - krok zpět a stav osy (timetravel.h) */
+static en_MCP_DISPATCH_RESULT _handle_run_back_to(const st_JSONL_MESSAGE *req,
+                                                  char **out_response);
+static en_MCP_DISPATCH_RESULT _handle_reverse_continue(const st_JSONL_MESSAGE *req,
+                                                       char **out_response);
+static en_MCP_DISPATCH_RESULT _handle_last_write(const st_JSONL_MESSAGE *req,
+                                                 char **out_response);
+static en_MCP_DISPATCH_RESULT _handle_history_bookmark(const st_JSONL_MESSAGE *req,
+                                                       char **out_response);
+static en_MCP_DISPATCH_RESULT _handle_history_back(const st_JSONL_MESSAGE *req,
+                                                   char **out_response);
+static en_MCP_DISPATCH_RESULT _handle_step_back(const st_JSONL_MESSAGE *req,
+                                                char **out_response);
+static en_MCP_DISPATCH_RESULT _handle_history_info(const st_JSONL_MESSAGE *req,
+                                                   char **out_response);
+/* step-back E3 - režim historie */
+static en_MCP_DISPATCH_RESULT _handle_history_config(const st_JSONL_MESSAGE *req,
+                                                     char **out_response);
+static void _history_status_members(JsonObject *o, const st_REPLAY_HIST_STATUS *hs);
 /* kp80 (D4) - snímek sekundárního výstupu zařízení devbus (druhý monitor) */
 static en_MCP_DISPATCH_RESULT _handle_device_screenshot(const st_JSONL_MESSAGE *req,
                                                         char **out_response);
@@ -1390,6 +1424,16 @@ static const st_MCP_CMD_MAP_ENTRY g_cmd_map[] = {
      * blocích (Rewind / Previous / Next decku). */
     { "cmt_load_directly",        DBGAPI_CMD_CMT_LOAD_DIRECTLY,       _handle_cmt_load_directly        },
     { "cmt_tape_step",            DBGAPI_CMD_CMT_TAPE_STEP,           _handle_cmt_tape_step            },
+    /* Krokování zpět (timetravel.h): krok zpět a stav osy. Na KONEC tabulky. */
+    { "step_back",                DBGAPI_CMD_STEP_BACK,               _handle_step_back                },
+    { "run_back_to",              DBGAPI_CMD_STEP_BACK,               _handle_run_back_to              },
+    { "reverse_continue",         DBGAPI_CMD_STEP_BACK,               _handle_reverse_continue         },
+    { "last_write",               DBGAPI_CMD_STEP_BACK,               _handle_last_write               },
+    { "history_bookmark",         DBGAPI_CMD_HISTORY_BOOKMARK,        _handle_history_bookmark         },
+    { "history_back",             DBGAPI_CMD_STEP_BACK,               _handle_history_back             },
+    { "history_info",             DBGAPI_CMD_HISTORY_INFO,            _handle_history_info             },
+    /* Režim historie: zapnutí, rozpočet, interval, převzetí řízení. */
+    { "history_config",           DBGAPI_CMD_HISTORY_CONFIG,          _handle_history_config           },
     /* sentinel */
     { NULL,              DBGAPI_CMD_NONE,              NULL                  },
 };
@@ -1855,6 +1899,8 @@ static JsonObject *_stop_record_to_json(const st_RUN_LOG_RECORD *rec) {
     json_object_set_int_member(o, "start_ticks", (gint64)rec->start_ticks);
     json_object_set_int_member(o, "stop_ticks", (gint64)rec->stop_ticks);
     json_object_set_int_member(o, "elapsed_ticks", (gint64)rec->elapsed_ticks);
+    json_object_set_int_member(o, "start_step", (gint64)rec->start_step);
+    json_object_set_int_member(o, "stop_step", (gint64)rec->stop_step);
     json_object_set_int_member(o, "frame", (gint64)rec->stop_frame);
     if (rec->bp_id >= 0) json_object_set_int_member(o, "bp_id", rec->bp_id);
     if (strcmp(rec->reason, "exit") == 0) {
@@ -2585,6 +2631,9 @@ static en_MCP_DISPATCH_RESULT _handle_dasm(const st_JSONL_MESSAGE *req,
  *    - `bytes_hex` (string) - max 4 bajty jako hex
  *    - `regs` (object) - registry před instrukcí (st_DEBUGGER_HISTORY_REGS):
  *      `af` .. `wz` hex16, `i`, `r` hex8, `iff1`, `iff2`, `im` čísla
+ *    - `step` (int) - číslo kroku hranice před instrukcí (krok zpět na
+ *      řádek: `step_back` s count = aktuální krok - step)
+ *    - `t` (int) - čas GDG začátku instrukce
  *
  * Pole `entries[i]` odpovídá `g_debugger_history.row[i]` (= raw
  * ring layout, NE chronologicky seřazený). Klient si zorientuje
@@ -2638,6 +2687,10 @@ static en_MCP_DISPATCH_RESULT _handle_history_get(const st_JSONL_MESSAGE *req,
         json_object_set_int_member(ro, "iff2", (hr->flags & DEBUGGER_HISTORY_F_IFF2) ? 1 : 0);
         json_object_set_int_member(ro, "im", (hr->flags & DEBUGGER_HISTORY_F_IM_MASK) >> DEBUGGER_HISTORY_F_IM_SHIFT);
         json_object_set_object_member(e, "regs", ro);
+        /* poloha řádku: krok a čas začátku instrukce (krok zpět na řádek:
+         * step_back count = aktuální krok - step) */
+        json_object_set_int_member(e, "step", (gint64)rows[i].step);
+        json_object_set_int_member(e, "t", (gint64)rows[i].ticks);
         json_array_add_object_element(entries, e);
     }
     json_object_set_array_member(data, "entries", entries);
@@ -4152,6 +4205,59 @@ static gboolean _bp_fill_param_from_json(JsonObject *obj,
 
 
 /**
+ * @brief Zapíše do objektu odpovědi adresu i v hex tvaru `0xF633`.
+ *
+ * Ozvěna v hex vedle desítkového `addr`, aby chybný převod adresy
+ * volajícím (např. 62515 = 0xF433 místo 0xF633 = 63027) byl vidět hned
+ * v odpovědi.
+ *
+ * @param obj    Objekt odpovědi (nesmí být NULL).
+ * @param member Jméno pole (obvykle "addr_hex").
+ * @param addr   16bitová adresa.
+ */
+static void _json_set_addr_hex(JsonObject *obj, const char *member, unsigned addr) {
+    char buf[8];
+    g_snprintf(buf, sizeof(buf), "0x%04X", addr & 0xFFFFu);
+    json_object_set_string_member(obj, member, buf);
+}
+
+
+/**
+ * @brief Zapíše do odpovědi vytvoření BP pole `enabled`, `conflict_id` a varování.
+ *
+ * Breakpoint PC_EXEC na adrese, kterou v mapě PC drží jiný breakpoint,
+ * vznikne vypnutý (breakpoints_add_auto()). Dřív to hlásil jen printf
+ * na stdout emulátoru, který MCP klient nevidí.
+ *
+ * @param resp        Objekt odpovědi (nesmí být NULL).
+ * @param addr        Adresa nového BP.
+ * @param enabled     Skutečný stav nového BP.
+ * @param conflict_id ID breakpointu, který adresu drží; 0 = žádný.
+ * @param prev_warning Dřívější varování téže odpovědi, nebo NULL; při
+ *                    konfliktu se k němu nové připojí.
+ *
+ * @post `warning` je v odpovědi jen při `conflict_id > 0` nebo s @p prev_warning.
+ */
+static void _json_set_bp_conflict(JsonObject *resp, unsigned addr, bool enabled,
+                                  int conflict_id, const char *prev_warning) {
+    json_object_set_boolean_member(resp, "enabled", enabled ? TRUE : FALSE);
+    json_object_set_int_member(resp, "conflict_id", conflict_id);
+    if (conflict_id > 0) {
+        gchar *msg = g_strdup_printf(
+            "%s%sAddress 0x%04X already has enabled breakpoint id=%d: "
+            "the new breakpoint was created disabled and will not stop. "
+            "Remove or disable id=%d first, or check the address.",
+            prev_warning ? prev_warning : "", prev_warning ? " " : "",
+            addr & 0xFFFFu, conflict_id, conflict_id);
+        json_object_set_string_member(resp, "warning", msg);
+        g_free(msg);
+    } else if (prev_warning) {
+        json_object_set_string_member(resp, "warning", prev_warning);
+    }
+}
+
+
+/**
  * @brief `bp_create_with_init` handler - atomický create + init BP.
  *
  * Parametry v `data` poli requestu:
@@ -4166,10 +4272,15 @@ static gboolean _bp_fill_param_from_json(JsonObject *obj,
  * Response payload:
  *  - `id` (int) - ID nově vytvořeného BP nebo -1 při selhání.
  *  - `created` (bool) - true při úspěchu.
- *  - `warning` (string, jen někdy) - BP vznikl s `addr_end` různým od
+ *  - `addr_hex` (string) - adresa nového BP ve tvaru `0xF633`.
+ *  - `enabled` (bool) - skutečný stav nového BP po aplikaci všech polí.
+ *  - `conflict_id` (int) - ID breakpointu, který adresu v mapě PC drží,
+ *    pokud nový PC_EXEC kvůli němu zůstal vypnutý; 0 = žádný.
+ *  - `warning` (string, jen někdy) - (1) BP vznikl s `addr_end` různým od
  *    `addr`, ale `addr_match_mode` zůstal SINGLE (nebyl v `fields`
- *    nebo je SINGLE): BP hlídá jen `addr`, rozsah se neuplatní. Chování
- *    se nemění, jde jen o upozornění klienta (dříve tichá past).
+ *    nebo je SINGLE): BP hlídá jen `addr`, rozsah se neuplatní; (2) nový
+ *    BP vznikl vypnutý kvůli `conflict_id`. Obě upozornění se spojí za
+ *    sebe. Chování se nemění, jde jen o upozornění klienta (dříve tichá past).
  *
  * Lifecycle: handler nastaví `p.id = -1`, zavolá CMD_BP_CREATE_WITH_INIT,
  * backend zavolá breakpoints_add_auto + aplikuje update_mask. Po návratu
@@ -4217,20 +4328,24 @@ static en_MCP_DISPATCH_RESULT _handle_bp_create_with_init(
         return _err_response(req_id, "BP_CREATE_WITH_INIT failed",
                              MCP_DISPATCH_EMU_ERROR, out_response);
     }
+    _json_set_addr_hex(resp, "addr_hex", (unsigned)p.addr);
     /* Nový BP má výchozí addr_match_mode SINGLE (breakpoints_add_auto);
      * addr_end se pak neuplatní. Upozorni, ale nic neměň. */
+    char range_msg[200];
+    const char *prev_warning = NULL;
     bool mode_single = !(mask & DBGAPI_BP_UM_ADDR_MATCH_MODE)
                        || (p.addr_match_mode == (uint8_t)BP_MATCH_SINGLE);
     if ((mask & DBGAPI_BP_UM_ADDR_END) && (p.addr_end != p.addr) && mode_single) {
-        char msg[200];
-        g_snprintf(msg, sizeof(msg),
+        g_snprintf(range_msg, sizeof(range_msg),
                    "addr_end (0x%04X) differs from addr (0x%04X), but "
                    "addr_match_mode is SINGLE: the breakpoint matches only "
                    "addr. Set addr_match_mode to RANGE to match the whole "
                    "range.",
                    (unsigned)p.addr_end, (unsigned)p.addr);
-        json_object_set_string_member(resp, "warning", msg);
+        prev_warning = range_msg;
     }
+    _json_set_bp_conflict(resp, (unsigned)p.addr, p.out_enabled,
+                          p.out_conflict_id, prev_warning);
     return _ok_response(req_id, resp, out_response);
 }
 
@@ -5132,6 +5247,11 @@ static en_MCP_DISPATCH_RESULT _handle_mem_write(const st_JSONL_MESSAGE *req,
  * Response:
  *  - `id` (int) - ID přiděleného breakpointu
  *  - `addr` (int) - echo
+ *  - `addr_hex` (string) - echo ve tvaru `0xF633`
+ *  - `enabled` (bool) - skutečný stav nového BP; false = adresu drží jiný
+ *    zapnutý PC_EXEC breakpoint a nový vznikl vypnutý
+ *  - `conflict_id` (int) - ID breakpointu, který adresu drží; 0 = žádný
+ *  - `warning` (string, jen při konfliktu) - totéž slovy
  *
  * Poznámka: V0.A.3 podporuje jen execution BP (= addr-only). Typed
  * BPs (MEM_READ/WRITE, IO, condition) jsou v scope V0.B+/V1.
@@ -5152,7 +5272,7 @@ static en_MCP_DISPATCH_RESULT _handle_bp_add(const st_JSONL_MESSAGE *req,
     }
     st_DBGAPI_BP_PARAM param = {
         .addr = (uint16_t)addr,
-        .id   = 0,   /* handler v dbgapi naplní přidělené ID */
+        .id   = 0,   /* handler v dbgapi naplní přidělené ID, enabled a conflict_id */
     };
     if (!_submit_dbgapi(DBGAPI_CMD_BP_ADD, &param, NULL)) {
         return _err_response(req_id, "BP_ADD failed",
@@ -5161,6 +5281,8 @@ static en_MCP_DISPATCH_RESULT _handle_bp_add(const st_JSONL_MESSAGE *req,
     JsonObject *resp = json_object_new();
     json_object_set_int_member(resp, "id",   param.id);
     json_object_set_int_member(resp, "addr", addr);
+    _json_set_addr_hex(resp, "addr_hex", (unsigned)addr);
+    _json_set_bp_conflict(resp, (unsigned)addr, param.enabled, param.conflict_id, NULL);
     return _ok_response(req_id, resp, out_response);
 }
 
@@ -5203,9 +5325,10 @@ static void _free_bp_list_result(st_DBGAPI_BP_LIST_RESULT *result) {
  * `MCP_DISPATCH_BP_LIST_MAX` (256). Response payload:
  *  - `count` (int) - počet vrácených BP
  *  - `breakpoints` (array) - každý prvek
- *    `{id, addr, addr_end, addr_match_mode, addr_mask, enabled, type,
+ *    `{id, addr, addr_hex, addr_end, addr_match_mode, addr_mask, enabled, type,
  *    zone, bank_id, bank_id_end, bank_match_mode, bank_id_mask, hits,
- *    condition}`. Bankové `bank_id_end` / `bank_id_mask` platí jen pro
+ *    condition}`; `addr_hex` je `addr` ve tvaru `0xF633`. Bankové
+ *    `bank_id_end` / `bank_id_mask` platí jen pro
  *    `bank_match_mode` RANGE / MASK (jména polí jako v .bpt exportu).
  *    `type` / `zone` jsou kanonické UPPER_SNAKE řetězce
  *    (bpt_type_to_string / bp_zone_to_string), `addr_match_mode` je
@@ -5235,6 +5358,7 @@ static en_MCP_DISPATCH_RESULT _handle_bp_list(const st_JSONL_MESSAGE *req,
         JsonObject *item = json_object_new();
         json_object_set_int_member(item, "id",      result->bp[i].id);
         json_object_set_int_member(item, "addr",    result->bp[i].addr);
+        _json_set_addr_hex(item, "addr_hex", (unsigned)result->bp[i].addr);
         json_object_set_int_member(item, "addr_end", result->bp[i].addr_end);
         json_object_set_string_member(item, "addr_match_mode",
             bp_match_mode_to_string(
@@ -5606,6 +5730,7 @@ static en_MCP_DISPATCH_RESULT _handle_step_n(const st_JSONL_MESSAGE *req,
  *
  * Response:
  *  - `addr` (int) - echo
+ *  - `addr_hex` (string) - echo ve tvaru `0xF633`
  *  - `running` (bool) - true (emu nastartoval temp-BP + run; dosažení
  *    cíle vyšle událost `paused` s `reason: "run_to"`, na konec běhu jde
  *    čekat přes `wait_stop`)
@@ -5686,6 +5811,7 @@ static en_MCP_DISPATCH_RESULT _handle_run_until_addr(const st_JSONL_MESSAGE *req
     }
     JsonObject *resp = json_object_new();
     json_object_set_int_member(resp, "addr", addr);
+    _json_set_addr_hex(resp, "addr_hex", (unsigned)addr);
     json_object_set_int_member(resp, "max_cycles", max_cycles);
     json_object_set_boolean_member(resp, "running", TRUE);
     json_object_set_int_member(resp, "run_seq", (gint64)run_to_result.run_seq);
@@ -8155,6 +8281,8 @@ static en_MCP_DISPATCH_RESULT _handle_callstack_get(const st_JSONL_MESSAGE *req,
                                 (gint64)param.overflow_count);
     json_object_set_int_member(resp, "cycles_now",
                                 (gint64)param.cycles_now);
+    /* Po kroku zpět (timetravel.h) chybí rámce z doby před skokem. */
+    json_object_set_boolean_member(resp, "partial", callstack_is_partial() ? TRUE : FALSE);
     /* Limit frames podle max_depth - vezmeme top max_depth frames
      * (= entries[count-1] = top stacku, entries[0] = nejstarší). */
     int total = param.count;
@@ -9231,7 +9359,8 @@ static en_MCP_DISPATCH_RESULT _trace_read_exec(int64_t req_id, JsonObject *d,
         if (_trace_kind_is_audio(kind)) {
             pr.cpu_divider = GDGCLK2CPU_DIVIDER;
             pr.audio_origin = audio_origin;
-            pr.gdg_hz = GDGCLK_BASE;
+            /* time_us a Hz tónu PSG ve skutečném čase (podle krystalu), stejně jako CSV zachycení */
+            pr.gdg_hz = GDGCLK_REAL_TICKS_PER_SEC;
             pr.audio_channels = AUDIO_SRC_CHANNELS_COUNT;
         }
         if (trace_reader_page(&pr, &p.out, _trace_resolve_cb, NULL, resp, &next) != 0) {
@@ -10030,7 +10159,8 @@ static const char *_media_slot_str(en_DBGAPI_MEDIA_SLOT s) {
  *
  * Pro buffer variantu MCP load - media subsystém nemá in-memory load API,
  * proto base64 dekódujeme do tmp souboru a předáme cestu dbgapi
- * handleru. Caller volat `g_unlink + g_free` po use.
+ * handleru. Caller volat `g_unlink + g_free` po use (u `media_insert`
+ * jen tehdy, když soubor nepřevzal slot - out_temp_taken).
  *
  * @param b64 Base64-encoded data.
  * @param[out] out_path Heap-alokovaná cesta (g_strdup); NULL při chybě.
@@ -10047,7 +10177,7 @@ static bool _b64_to_tempfile(const char *b64, char **out_path) {
     }
     GError *err = NULL;
     gchar *tmp_path = NULL;
-    gint   fd = g_file_open_tmp("mcp-media-XXXXXX", &tmp_path, &err);
+    gint   fd = g_file_open_tmp(MCP_DISPATCH_TEMP_PREFIX "XXXXXX", &tmp_path, &err);
     if (fd < 0 || !tmp_path) {
         if (err) g_error_free(err);
         g_free(decoded);
@@ -10340,13 +10470,26 @@ static en_MCP_DISPATCH_RESULT _handle_media_load_binary(const st_JSONL_MESSAGE *
  * Volá `DBGAPI_CMD_MEDIA_INSERT`. Slot whitelist validace probíhá zde
  * v dispatch vrstvě před vložením do dbgapi fronty.
  *
+ * Nastavení (INI): vložení s `path` zapíše cestu obrazu (disketa, Quick
+ * Disk i s ochranou podle `ro`, IDE8) jako výběr v GUI, soubor nastavení
+ * se uloží při ukončení. S `bytes_b64` se obsah dekóduje do dočasného
+ * souboru `mcp-media-XXXXXX` (_b64_to_tempfile()), param.keep_cfg = 1
+ * a nastavení mechaniky zůstane, jaké bylo (příští start vloží obraz
+ * z INI); `ro` u Quick Disku platí jen pro vložený obraz. Dočasný soubor
+ * dispatch po příkazu smaže, kromě IDE8: ten ho drží otevřený, převezme
+ * (param.filepath_is_temp -> out_temp_taken) a smaže sám při vysunutí,
+ * vložení jiného obrazu a ukončení.
+ *
  * WARNING (klient): pokud je ve slotu jíž jiné médium, dojde k jeho
  * automatickému umount (= ekvivalent eject + insert).
  *
  * Slot `cmt` jde stejnou cestou jako `cmt_open`: soubor pásky se nejdřív
  * ověří (neúspěch vloženou pásku nevysune), odpověď nese `warning`
  * ("Unsaved tape changes were discarded", když se zahodila páska Modified
- * nebo nahrávání, a varování otevření pásky).
+ * nebo nahrávání, a varování otevření pásky). `bytes_b64` u slotu `cmt`
+ * = MCP_DISPATCH_INVALID_PARAMS ("bytes_b64 is not supported for the cmt
+ * slot ..."): formát pásky se pozná jen podle přípony jména souboru
+ * a dočasný soubor ji nemá; dočasný soubor nevznikne, páska se nemění.
  *
  * Sloty `fdc0` / `fdc1`: je-li tentýž soubor už vložený v jiné mechanice,
  * vloží se obraz s ochranou proti zápisu a odpověď nese `warning`
@@ -10385,6 +10528,18 @@ static en_MCP_DISPATCH_RESULT _handle_media_insert(const st_JSONL_MESSAGE *req,
     if (json_object_has_member(data_obj, "ro")) {
         ro = json_object_get_boolean_member(data_obj, "ro");
     }
+    if (has_b64 && slot == DBGAPI_MEDIA_SLOT_CMT) {
+        /* Formát pásky pozná cmt_open_file() jen podle přípony jména
+         * souboru a dočasný soubor z _b64_to_tempfile() žádnou nemá:
+         * vložení by vždy selhalo obecnou chybou. Odmítnout dřív, než
+         * dočasný soubor vznikne; stroj ani vložená páska se nemění. */
+        g_free(path); g_free(b64);
+        return _err_response(req_id,
+                             "bytes_b64 is not supported for the cmt slot (the tape format "
+                             "is recognized by the file name extension); use path, or "
+                             "media_load_mzf / media_run_mzf with bytes_b64 for an MZF program",
+                             MCP_DISPATCH_INVALID_PARAMS, out_response);
+    }
     char *tmp_path = NULL;
     if (has_b64) {
         if (!_b64_to_tempfile(b64, &tmp_path)) {
@@ -10400,6 +10555,11 @@ static en_MCP_DISPATCH_RESULT _handle_media_insert(const st_JSONL_MESSAGE *req,
         .filepath   = target,
         .load_addr  = 0,
         .read_only  = (uint8_t)(ro ? 1 : 0),
+        /* dočasný soubor nesmí do nastavení mechaniky (INI) */
+        .keep_cfg   = (uint8_t)(has_b64 ? 1 : 0),
+        /* dočasný soubor vytvořil dispatch, slot ho smí převzít */
+        .filepath_is_temp = (uint8_t)(has_b64 ? 1 : 0),
+        .out_temp_taken = 0,
         .out_size   = 0,
         .out_qd_switched = 0,
         .out_result = 0,
@@ -10407,11 +10567,12 @@ static en_MCP_DISPATCH_RESULT _handle_media_insert(const st_JSONL_MESSAGE *req,
     bool ok = _submit_dbgapi(DBGAPI_CMD_MEDIA_INSERT, &param, NULL);
     int rc = param.out_result;
     if (tmp_path) {
-        /* Pozor: pro slot kde subsystem drží file open (fdc, ide8) tmp
-         * soubor po unlink může zůstat využitelný (POSIX), ale na
-         * Windows MZ-800 emu drží handle, takže delete může selhat.
-         * Pro V1.B.1 přijatelné - mount drží data, smazání je best-effort. */
-        g_unlink(tmp_path);
+        /* Disketa a Quick Disk (režim cached) mají obraz v paměti, soubor
+         * se smaže hned. IDE8 soubor drží otevřený a po úspěšném vložení
+         * ho převzal (out_temp_taken): smaže ho sám při vysunutí, vložení
+         * jiného obrazu a ukončení (ide8_drive_close_image()), tady se na
+         * něj nesahá. Neúspěšné vložení soubor nepřevezme - smazat. */
+        if (!param.out_temp_taken) g_unlink(tmp_path);
         g_free(tmp_path);
     }
     if (!ok) {
@@ -10590,6 +10751,10 @@ static const char *const g_settings_live_keys[] = {
      * číslo, bootstrap_device.h). Platí od příštího media_run_mzf /
      * --run-mzf; zápis ověří _handle_settings_set() i dbgapi (SETTINGS_SET). */
     "CMT/run_mzf_device",
+    /* CMT - pořadí souborů z adresáře pro --cmt <adresář> (KEYWORD name |
+     * time). Platí od příštího startu (čte ho jen příkazová řádka); zápis
+     * ověří _handle_settings_set() i dbgapi (SETTINGS_SET). */
+    "CMT/dir_order",
     /* CMTHACK - Direct Save: jako položka menu jen ve STOP a ne při
      * záznamu nebo přehrávání vstupů (dbgapi SETTINGS_SET, chyby
      * DBGAPI_SETTINGS_ERR_NOT_STOPPED / _REPLAY);
@@ -10671,6 +10836,46 @@ static const char *_settings_type_str(en_DBGAPI_SETTINGS_TYPE t) {
 }
 
 
+#ifndef MZ800EMU_MCP_TEST_BUILD
+/**
+ * @brief Úloha pro vlákno UI: dočte SETTINGS_GET prvku konfigurace UI.
+ * @param data st_DBGAPI_SETTINGS_PARAM * s out_ui_elm z handleru SETTINGS_GET.
+ * @note Vlákno UI (cfgmain_ui_call()).
+ */
+static void _settings_get_ui_job(void *data) {
+    (void)dbgapi_settings_get_ui_owned((st_DBGAPI_SETTINGS_PARAM *)data);
+}
+#endif
+
+
+/**
+ * @brief Provede SETTINGS_GET; prvek konfigurace UI přečte na vlákně UI.
+ *
+ * Příkaz DBGAPI_CMD_SETTINGS_GET vyřídí vlákno emulátoru. U prvku
+ * vlastníka UI (out_result DBGAPI_SETTINGS_UI_OWNED) hodnotu nečte;
+ * tato funkce ji pak přečte na vlákně UI (cfgmain_ui_call() +
+ * dbgapi_settings_get_ui_owned()) a čeká na výsledek, odpověď je tedy
+ * stejná jako u prvku jádra. Když vlákno UI požadavek do
+ * MCP_DISPATCH_UI_CALL_TIMEOUT_MS nevyzvedne nebo se aplikace ukončuje,
+ * vrací false s out_result DBGAPI_SETTINGS_UI_OWNED.
+ *
+ * @param p Parametr příkazu (IN module, element; OUT out_*).
+ * @return true = přečteno (out_result 0).
+ * @note Volá vlákno, které vyřizuje požadavek MCP (ne vlákno emulátoru
+ *       ani hlavní vlákno).
+ */
+static bool _settings_get_submit(st_DBGAPI_SETTINGS_PARAM *p) {
+    bool ok = _submit_dbgapi(DBGAPI_CMD_SETTINGS_GET, p, NULL);
+#ifndef MZ800EMU_MCP_TEST_BUILD
+    if (!ok && p->out_result == DBGAPI_SETTINGS_UI_OWNED && p->out_ui_elm) {
+        ok = cfgmain_ui_call(_settings_get_ui_job, p, MCP_DISPATCH_UI_CALL_TIMEOUT_MS)
+             && p->out_result == 0;
+    }
+#endif
+    return ok;
+}
+
+
 /**
  * @brief `settings_get` handler - přečte INI klíč.
  *
@@ -10685,6 +10890,8 @@ static const char *_settings_type_str(en_DBGAPI_SETTINGS_TYPE t) {
  * zapsaná přes settings_set; změny z menu se do ní promítnou až při
  * ukládání INI). `live` je hodnota proměnné, se kterou pracuje
  * zařízení; jen u prvků s přímou číselnou vazbou, jinak chybí.
+ * Prvek konfigurace UI (sekce oken) se čte na vlákně UI
+ * (_settings_get_submit()), odpověď má stejný tvar.
  *
  * Chyby:
  *   - Missing key, invalid format - INVALID_PARAMS
@@ -10736,7 +10943,7 @@ static en_MCP_DISPATCH_RESULT _handle_settings_get(const st_JSONL_MESSAGE *req,
         .out_type   = DBGAPI_SETTINGS_TYPE_UNKNOWN,
         .out_result = 0,
     };
-    bool ok = _submit_dbgapi(DBGAPI_CMD_SETTINGS_GET, &param, NULL);
+    bool ok = _settings_get_submit(&param);
     int rc = param.out_result;
     if (!ok) {
         const char *msg = (rc == -2) ? "Module not found"
@@ -10859,6 +11066,13 @@ static en_MCP_DISPATCH_RESULT _handle_settings_set(const st_JSONL_MESSAGE *req,
             g_free(key); g_free(value);
             return res;
         }
+    }
+    /* Pořadí souborů z adresáře: jen klíčová slova name a time (dbgapi zápis
+     * ověří znovu). */
+    if (strcmp(key, "CMT/dir_order") == 0 && strcmp(value, "name") != 0 && strcmp(value, "time") != 0) {
+        g_free(key); g_free(value);
+        return _err_response(req_id, "Invalid value (expected name or time)",
+                              MCP_DISPATCH_INVALID_PARAMS, out_response);
     }
     char *mod = NULL, *elm = NULL;
     if (!_settings_split_key(key, &mod, &elm)) {
@@ -16899,6 +17113,48 @@ static void _test_hook_maybe_arm_stall(const st_MCP_CMD_MAP_ENTRY *entry) {
     if (!g_atomic_int_compare_and_exchange(&s_used, 0, 1)) return;
     dbgapi_test_arm_dispatch_stall(entry->dbgapi_cmd, s_ms);
 }
+
+
+/**
+ * @brief Úloha pro vlákno UI: uložení INI za běhu jako tlačítko Save dialogu nastavení MCP.
+ * @param data bool * - výsledek dbgapi_ui_cfg_save_runtime().
+ * @note Vlákno UI (cfgmain_ui_call()).
+ */
+static void _test_hook_cfg_save_job(void *data) {
+    *(bool *)data = dbgapi_ui_cfg_save_runtime();
+}
+
+
+/**
+ * @brief Testovací háček: po vybraném příkazu uloží INI za běhu z vlákna UI.
+ *
+ * Proměnná prostředí MZ800EMU_TEST_CFG_SAVE_MCP_CMD (čte se jednou, při
+ * prvním požadavku) nese wire jméno příkazu (např. "ping"). Po každém
+ * vyřízení příkazu toho jména se na vlákně UI zavolá
+ * dbgapi_ui_cfg_save_runtime() - stejná funkce, kterou volá tlačítko Save
+ * dialogu nastavení MCP (okno v testu bez obrazovky není) - a počká se
+ * na ni. Výsledek jde na stderr ("[MCP] test cfg save: ..."). Slouží jen
+ * testu tests/mcp/test_cfg_thread_owner.py; v běžném provozu proměnná
+ * není nastavená a háček nic nedělá.
+ *
+ * @param entry Záznam dispatch tabulky právě vyřízeného příkazu.
+ * @note Vlákno, které vyřizuje požadavek MCP.
+ */
+static void _test_hook_maybe_cfg_save(const st_MCP_CMD_MAP_ENTRY *entry) {
+    static gsize s_init = 0;
+    static char *s_cmd = NULL;
+
+    if (g_once_init_enter(&s_init)) {
+        const char *c = g_getenv("MZ800EMU_TEST_CFG_SAVE_MCP_CMD");
+        if (c && c[0]) s_cmd = g_strdup(c);
+        g_once_init_leave(&s_init, 1);
+    }
+    if (!s_cmd || strcmp(entry->name, s_cmd) != 0) return;
+    bool saved = false;
+    bool ran = cfgmain_ui_call(_test_hook_cfg_save_job, &saved, MCP_DISPATCH_UI_CALL_TIMEOUT_MS);
+    fprintf(stderr, "[MCP] test cfg save: %s\n",
+            !ran ? "not run on the UI thread" : (saved ? "saved" : "not saved"));
+}
 #endif
 
 
@@ -16958,7 +17214,26 @@ en_MCP_DISPATCH_RESULT mcp_dispatch_request(const st_JSONL_MESSAGE *req,
                 s_submit_track.req_cmd = g_cmd_map[i].dbgapi_cmd;
                 s_submit_track.req_pending = true;
             }
+            /* Režim historie (replay.h): v minulosti osy zásah zahodí
+             * budoucnost osy; bez výslovného `on_history_change: "truncate"`
+             * se odmítne a nic se neprovede. */
+            if (dobj && json_object_has_member(dobj, "on_history_change")) {
+                const char *v = json_object_get_string_member(dobj, "on_history_change");
+                if (!mutating || !v || strcmp(v, "truncate") != 0) {
+                    return _err_response(req_id, "Invalid parameters: on_history_change must be \"truncate\" "
+                                         "and is accepted only by commands that change the machine state",
+                                         MCP_DISPATCH_INVALID_PARAMS, out_response);
+                }
+            } else if (mutating && replay_hist_in_past()) {
+                return _err_response(req_id, "the machine is in the past of the step-back history: a change "
+                                     "here drops the history after this point; pass on_history_change: "
+                                     "\"truncate\", or call history_config with truncate_here: true first",
+                                     MCP_DISPATCH_EMU_ERROR, out_response);
+            }
             en_MCP_DISPATCH_RESULT rc = g_cmd_map[i].handler(req, out_response);
+#ifndef MZ800EMU_MCP_TEST_BUILD
+            _test_hook_maybe_cfg_save(&g_cmd_map[i]);
+#endif
             if (s_submit_track.rev_failed) {
                 /* Podmínka revize nesplněna: nic se neprovedlo; jednotná
                  * chyba místo chyby handleru. */
@@ -17118,7 +17393,51 @@ const char *const *mcp_dispatch_get_supported_commands(void) {
 }
 
 
+int mcp_dispatch_remove_stale_temp_files(const char *dir, long min_age_s) {
+    if (!dir || dir[0] == '\0') return 0;
+    GDir *d = g_dir_open(dir, 0, NULL);
+    if (!d) return 0;
+
+    const size_t prefix_len = strlen(MCP_DISPATCH_TEMP_PREFIX);
+    const time_t now = time(NULL);
+    int removed = 0;
+    const gchar *name;
+    while ((name = g_dir_read_name(d)) != NULL) {
+        if (0 != strncmp(name, MCP_DISPATCH_TEMP_PREFIX, prefix_len)) continue;
+        const char *suffix = name + prefix_len;
+        if (strlen(suffix) != MCP_DISPATCH_TEMP_SUFFIX_LEN) continue;
+        int i;
+        for (i = 0; i < MCP_DISPATCH_TEMP_SUFFIX_LEN; i++) {
+            if (!g_ascii_isalnum(suffix[i])) break;
+        }
+        if (i != MCP_DISPATCH_TEMP_SUFFIX_LEN) continue;
+
+        gchar *path = g_build_filename(dir, name, NULL);
+        GStatBuf st;
+        if (!g_file_test(path, G_FILE_TEST_IS_SYMLINK) && 0 == g_stat(path, &st) && S_ISREG(st.st_mode)
+            && st.st_mtime <= now && (now - st.st_mtime) >= (time_t)min_age_s) {
+            if (0 == g_remove(path)) removed++;
+        }
+        g_free(path);
+    }
+    g_dir_close(d);
+    return removed;
+}
+
+
 void mcp_dispatch_init(void) {
+#ifndef MZ800EMU_MCP_TEST_BUILD
+    /* Úklid po dřívějším pádu: opuštěné dočasné soubory "mcp-media-XXXXXX"
+     * (_b64_to_tempfile()) v dočasném adresáři systému. Jednou za proces,
+     * ne při každém restartu TCP serveru; v testovacím buildu vůbec
+     * (jednotkové testy nesahají do dočasného adresáře uživatele). */
+    static gsize s_stale_temp_removed = 0;
+    if (g_once_init_enter(&s_stale_temp_removed)) {
+        (void)mcp_dispatch_remove_stale_temp_files(g_get_tmp_dir(), MCP_DISPATCH_STALE_TEMP_AGE_S);
+        g_once_init_leave(&s_stale_temp_removed, 1);
+    }
+#endif
+
     if (g_supported_cmd_names != NULL) {
         /* Idempotence - druhé volání je no-op. */
         return;
@@ -17468,9 +17787,11 @@ static en_MCP_DISPATCH_RESULT _handle_get_platform_info(
      * GDGCLK / GDGCLK2CPU_DIVIDER, CTC0 input je GDGCLK / CTC0_DIVIDER,
      * PSG input je CPU_CLOCK / 16 (= PSG_DIVIDER = 16 * CPU_DIVIDER).
      *
-     * GDGCLK_BASE = simulovaná frekvence (= clean násobky pro
-     * timing matematiku). GDGCLK_REAL_BASE = skutečná krystalová
-     * frekvence (= 14.318 MHz NTSC, 17.734 MHz PAL).
+     * GDGCLK_BASE = emulované takty za jmenovitou sekundu (= celé
+     * snímky x 50 / 60, čísla pro determinismus stroje). GDGCLK_REAL_BASE
+     * = skutečná krystalová frekvence (= 14.318 MHz NTSC, 17.734 MHz PAL);
+     * podle ní běží tempo emulace a zvukový výstup, proto pole *_real_hz
+     * (stávající pole zůstávají kvůli kompatibilitě).
      *
      * CTC1+CTC2 vstupy jsou cascade-driven (= výstup CTC0 nebo
      * per-platform routing); klient čte aktuální mode + count
@@ -17486,13 +17807,20 @@ static en_MCP_DISPATCH_RESULT _handle_get_platform_info(
     json_object_set_int_member(clocks, "ctc0_input_hz",
                                (gint64)(GDGCLK_BASE / GDGCLK_CTC0_DIVIDER));
     json_object_set_int_member(clocks, "ctc0_divider", GDGCLK_CTC0_DIVIDER);
+    json_object_set_double_member(clocks, "cpu_real_hz",
+                                  (double)GDGCLK_REAL_TICKS_PER_SEC / (double)GDGCLK2CPU_DIVIDER);
+    json_object_set_double_member(clocks, "ctc0_input_real_hz",
+                                  (double)GDGCLK_REAL_TICKS_PER_SEC / (double)GDGCLK_CTC0_DIVIDER);
 #if HAVE_PSG
     json_object_set_int_member(clocks, "psg_input_hz",
                                (gint64)(GDGCLK_BASE / PSG_DIVIDER));
     json_object_set_int_member(clocks, "psg_divider", PSG_DIVIDER);
+    json_object_set_double_member(clocks, "psg_input_real_hz",
+                                  (double)GDGCLK_REAL_TICKS_PER_SEC / (double)PSG_DIVIDER);
 #else
     json_object_set_null_member(clocks, "psg_input_hz");
     json_object_set_null_member(clocks, "psg_divider");
+    json_object_set_null_member(clocks, "psg_input_real_hz");
 #endif
     json_object_set_null_member(clocks, "ctc1_input_hz");
     json_object_set_null_member(clocks, "ctc2_input_hz");
@@ -17513,6 +17841,8 @@ static en_MCP_DISPATCH_RESULT _handle_get_platform_info(
                                (gint64)VIDEO_SCREEN_TICKS);
     json_object_set_int_member(scanline, "screens_per_sec",
                                (gint64)VIDEO_SCREENS_PER_SEC);
+    /* skutečná snímková frekvence podle krystalu (50,036326 PAL, 59,922743 NTSC) */
+    json_object_set_double_member(scanline, "screens_per_sec_real", GDGCLK_REAL_FPS);
     json_object_set_int_member(scanline, "display_width",
                                (gint64)VIDEO_DISPLAY_WIDTH);
     json_object_set_int_member(scanline, "display_height",
@@ -18529,13 +18859,18 @@ static double _ac_round(double v, int dec) {
 /**
  * @brief Zkopíruje rozsah proudu [from, to) po kusech (zámek modulu jen na kus).
  *
+ * Kusy bere audio_capture_stream_copy_window(): kopie je vždy podmnožina
+ * okna [from, to) (přepsaný začátek se vynechá, nic za `to` se nepřidá),
+ * průnik s drženým úsekem se počítá pod zámkem spolu s kopií kusu.
+ *
  * @param st        Proud.
  * @param from      První požadovaný záznam.
  * @param to        Za posledním požadovaným záznamem.
  * @param out_rs    Výstup: velikost záznamu (0 = proud se nedrží).
  * @param out_seq   Výstup: seq prvního zkopírovaného záznamu (>= from; vyšší =
  *                  starší záznamy ring už přepsal).
- * @param out_count Výstup: počet souvisle zkopírovaných záznamů.
+ * @param out_count Výstup: počet souvisle zkopírovaných záznamů
+ *                  (`*out_seq + *out_count <= to`).
  * @param out_seg   Výstup: segment (zachycení) první kopie.
  * @return Záznamy (g_free volající), NULL = nic; při změně segmentu nebo
  *         díře uprostřed (ring přepisoval během kopie) skončí dřív.
@@ -18552,7 +18887,7 @@ static uint8_t *_ac_copy_range(en_AUDIO_CAPTURE_STREAM st, uint64_t from, uint64
     bool first = true;
     while (seq < to) {
         st_AUDIO_CAPTURE_STREAM_COPY c;
-        if (!audio_capture_stream_copy(st, seq, to - seq, AC_READ_CHUNK_BYTES, &c)) {
+        if (!audio_capture_stream_copy_window(st, seq, to, AC_READ_CHUNK_BYTES, &c)) {
             audio_capture_stream_copy_clear(&c);
             break;
         }
@@ -18614,10 +18949,296 @@ static JsonArray *_ac_spans_json(const uint8_t *flags, size_t n, uint64_t base, 
     return a;
 }
 
-/** @brief Index vzorku PCM (44100 Hz) pro absolutní čas [takty GDG]. */
-static uint64_t _ac_sample_at(uint64_t t, uint64_t origin) {
-    if (t <= origin) return 0;
-    return (t - origin) * AUDIO_CAPTURE_WAV_RATE / GDGCLK_BASE;
+/**
+ * @brief Konec snímku v indexech vzorků reference (za posledním vzorkem snímku).
+ *
+ * Hranice snímků v souhrnu se berou z uložených indexů záznamu snímku
+ * (`ref_first`, `ref_samples`), tedy ze stejného zdroje jako index hranic,
+ * podle kterého vrací vzorky audio_capture_pcm (ac_push_frame() zapisuje
+ * do záznamu i do indexu tutéž hodnotu). Přepočet z taktů by se na části
+ * hranic lišil o 1 vzorek: renderer počítá vzorek ukončený přesně na konci
+ * snímku ještě do snímku (floor(((t + 1) * R - 1) / F)), floor(t * R / F)
+ * ne. Bez rendereru (ref_samples 0) je konec roven začátku, stejně jako
+ * v indexu hranic.
+ *
+ * @param r Záznam snímku z paměti zachycení.
+ * @return ref_first + ref_samples.
+ */
+static uint64_t _ac_frame_ref_end(const st_AUDIO_CAPTURE_FRAME_REC *r) {
+    return r->ref_first + (uint64_t) r->ref_samples;
+}
+
+/**
+ * @brief Počet vzorků PCM (44100 Hz) na `frames` snímků ve skutečném čase (zaokrouhleno dolů).
+ *
+ * Snímek má podle krystalu zlomkový počet vzorků (PAL 881,36, NTSC 735,95):
+ * `floor(frames * 44100 * takty snímku / krystal)`. Počítá se přes podíl
+ * a zbytek `frames` po dělení krystalem, takže mezivýsledek nepřeteče;
+ * výsledek nad UINT64_MAX (frames nad asi 2,1e16) se nasytí na UINT64_MAX.
+ *
+ * @param frames Počet snímků (libovolný).
+ * @return Počet vzorků, nejvýš UINT64_MAX.
+ */
+static uint64_t _ac_frames_to_samples(uint64_t frames) {
+    const uint64_t num = (uint64_t) AUDIO_CAPTURE_WAV_RATE * (uint64_t) VIDEO_SCREEN_TICKS;
+    const uint64_t den = GDGCLK_REAL_TICKS_PER_SEC;
+    const uint64_t q = frames / den, r = frames % den;
+    const uint64_t part = r * num / den;   /* r < den: r * num < 2^63 */
+    if (q > (UINT64_MAX - part) / num) return UINT64_MAX;
+    return q * num + part;
+}
+
+/**
+ * @brief Výsledek kontroly návaznosti SDL cesty na referenci (_ac_sdl_continuity()).
+ *
+ * @invariant ok == false => shift_frame je číslo prvního snímku, na kterém se
+ *            posun SDL proti referenci změnil.
+ */
+typedef struct st_AC_SDL_CONT {
+    bool ok;               /**< Posun SDL proti referenci je v celém úseku stálý (do tolerance). */
+    int64_t delta;         /**< Posun sdl_first - ref_first prvního snímku úseku [vzorky]. */
+    int64_t shift;         /**< Posun pro mapování indexů: delta, když je větší než tolerance (po vynechaných blocích), jinak 0. */
+    uint64_t shift_frame;  /**< První snímek se změněným posunem (jen při ok == false). */
+    uint64_t empty_frames; /**< Snímky úseku bez jediného vzorku SDL (vynechaný blok). */
+    uint64_t frames;       /**< Zkontrolované snímky. */
+} st_AC_SDL_CONT;
+
+/**
+ * @brief Ověří z uložených hranic snímků, že SDL cesta v úseku navazuje na referenci.
+ *
+ * Souhrn páruje vzorek reference i se vzorkem SDL i + posun + lag. To platí jen
+ * tam, kde se počítadla obou proudů rozcházejí o stálý posun: SDL blok, který
+ * zvukové zařízení v MAX SPEED nevyžádalo, se do zachycení nedostane, a od toho
+ * snímku je SDL vůči referenci posunutá o celý blok (881 / 882, 735 / 736
+ * vzorků). Kontroluje se posun sdl_first - ref_first na začátku i konci každého
+ * snímku, jehož vzorky reference zasahují do [from, to); tolerance je polovina
+ * bloku (jmenovité zachycení kolísá o 0 až 2 vzorky zaokrouhlením, vynechaný blok
+ * o celý blok). Záznamy snímků jdou za sebou: nejdřív `fr` (snímky first ..),
+ * pak `fx` (následující snímky za oknem).
+ *
+ * @param fr    Záznamy snímků okna, `nfr` položek (snímek first + i).
+ * @param nfr   Počet záznamů okna.
+ * @param fx    Záznamy snímků za oknem (smí být NULL), `nx` položek.
+ * @param nx    Počet záznamů za oknem.
+ * @param first Číslo snímku fr[0].
+ * @param from  Začátek úseku v indexech reference.
+ * @param to    Konec úseku (bez) v indexech reference.
+ * @param out   Výstup.
+ */
+static void _ac_sdl_continuity(const st_AUDIO_CAPTURE_FRAME_REC *fr, uint64_t nfr,
+                               const st_AUDIO_CAPTURE_FRAME_REC *fx, uint64_t nx,
+                               uint64_t first, uint64_t from, uint64_t to, st_AC_SDL_CONT *out) {
+    memset(out, 0, sizeof(*out));
+    out->ok = true;
+    const int64_t tol = (int64_t) (_ac_frames_to_samples(1) / 2u);
+    bool have = false;
+    for (uint64_t k = 0; k < nfr + nx; k++) {
+        const st_AUDIO_CAPTURE_FRAME_REC *r = (k < nfr) ? &fr[k] : &fx[k - nfr];
+        const uint64_t a = r->ref_first, e = r->ref_first + (uint64_t) r->ref_samples;
+        if (e <= from) continue;
+        if (a >= to) break;
+        const int64_t d0 = (int64_t) r->sdl_first - (int64_t) a;
+        const int64_t d1 = (int64_t) (r->sdl_first + (uint64_t) r->sdl_samples) - (int64_t) e;
+        if (!have) {
+            out->delta = d0;
+            have = true;
+        }
+        out->frames++;
+        if (r->ref_samples && !r->sdl_samples) out->empty_frames++;
+        const int64_t x0 = d0 - out->delta, x1 = d1 - out->delta;
+        if (out->ok && (x0 > tol || x0 < -tol || x1 > tol || x1 < -tol)) {
+            out->ok = false;
+            out->shift_frame = first + k;
+        }
+    }
+    out->shift = (out->delta > tol || out->delta < -tol) ? out->delta : 0;
+}
+
+/**
+ * @brief Výsledek kontroly časové základny v dosahu posunu (_ac_timescale_reach()).
+ *
+ * @invariant off_nominal > 0 <=> first_frame je číslo prvního snímku dosahu
+ *            s délkou mimo jmenovitou o víc než toleranci.
+ */
+typedef struct st_AC_TIMESCALE_REACH {
+    uint64_t off_nominal; /**< Snímky dosahu s délkou mimo jmenovitou (vlastní rychlost). */
+    uint64_t first_frame; /**< První z nich (jen při off_nominal > 0). */
+    uint64_t frames;      /**< Zkontrolované snímky dosahu. */
+} st_AC_TIMESCALE_REACH;
+
+/**
+ * @brief Ověří délku snímků, které porovnání skutečně použije, i za koncem okna.
+ *
+ * Pravidlo délky je stejné jako pro snímky okna v _handle_audio_capture_summary()
+ * (odchylka `len_ticks` od VIDEO_SCREEN_TICKS nejvýš `tol` taktů). Kontrola
+ * návaznosti (_ac_sdl_continuity()) s tolerancí poloviny bloku pozná vynechaný
+ * blok SDL, ale ne několik snímků s mírně jiným taktem (90 %, 110 %): reference
+ * má na takový snímek vzorky jeho emulovaného času, SDL cesta jeden blok, takže
+ * od něj tentýž index ukazuje v obou proudech jinam, a rozdíl indexů roste jen
+ * o desítky vzorků na snímek (posudek 1a0f1a18: 881 dvojic `ok` přes přechod
+ * na 110 %). Zkontroluje se proto každý snímek, jehož vzorky reference zasahují
+ * do [from, to), nebo jehož vzorky SDL zasahují do [from + shift, to + shift)
+ * (souřadnice SDL po mapování přes posun souvislého úseku). Záznamy jdou za
+ * sebou: nejdřív `fr` (snímky first ..), pak `fx`.
+ *
+ * Snímek bez uloženého záznamu (otevřený snímek živého zachycení, zbytek SDL
+ * po zastavení) se zkontrolovat nedá a do výsledku se nezapočítá - viz
+ * popis _handle_audio_capture_summary().
+ *
+ * @param fr    Záznamy snímků okna, `nfr` položek (snímek first + i).
+ * @param nfr   Počet záznamů okna.
+ * @param fx    Záznamy snímků za oknem (smí být NULL), `nx` položek.
+ * @param nx    Počet záznamů za oknem.
+ * @param first Číslo snímku fr[0].
+ * @param from  Začátek dosahu v indexech reference.
+ * @param to    Konec dosahu (bez) v indexech reference (konec porovnávaného úseku + posun).
+ * @param shift Posun SDL proti referenci pro mapování indexů (st_AC_SDL_CONT::shift).
+ * @param tol   Tolerance délky snímku [takty].
+ * @param out   Výstup.
+ */
+static void _ac_timescale_reach(const st_AUDIO_CAPTURE_FRAME_REC *fr, uint64_t nfr,
+                                const st_AUDIO_CAPTURE_FRAME_REC *fx, uint64_t nx,
+                                uint64_t first, uint64_t from, uint64_t to, int64_t shift,
+                                uint64_t tol, st_AC_TIMESCALE_REACH *out) {
+    memset(out, 0, sizeof(*out));
+    const int64_t sf = (int64_t) from + shift, st = (int64_t) to + shift;
+    for (uint64_t k = 0; k < nfr + nx; k++) {
+        const st_AUDIO_CAPTURE_FRAME_REC *r = (k < nfr) ? &fr[k] : &fx[k - nfr];
+        const uint64_t a = r->ref_first, e = r->ref_first + (uint64_t) r->ref_samples;
+        const int64_t sa = (int64_t) r->sdl_first, se = sa + (int64_t) r->sdl_samples;
+        const bool in_ref = (e > from && a < to);
+        const bool in_sdl = (r->sdl_samples > 0 && se > sf && sa < st);
+        if (!in_ref && !in_sdl) continue;
+        out->frames++;
+        const uint64_t len = r->len_ticks;
+        const uint64_t dev = (len > VIDEO_SCREEN_TICKS) ? len - VIDEO_SCREEN_TICKS : VIDEO_SCREEN_TICKS - len;
+        if (dev > tol) {
+            if (out->off_nominal == 0) out->first_frame = first + k;
+            out->off_nominal++;
+        }
+    }
+}
+
+/**
+ * @brief _ac_copy_range() proudu SDL pro indexy reference posunuté o `shift`.
+ *
+ * Kopíruje SDL [from + shift, to + shift) a začátek vrací zpět v indexech
+ * reference (*out_seq - shift), takže zbytek souhrnu počítá v jedněch
+ * souřadnicích. Začátek pod nulou se ořízne.
+ *
+ * @param from    Začátek v indexech reference.
+ * @param to      Konec (bez) v indexech reference.
+ * @param shift   Posun SDL proti referenci (sdl index = index reference + shift).
+ * @param rs      Výstup: velikost záznamu.
+ * @param out_seq Výstup: index reference prvního zkopírovaného vzorku.
+ * @param out_n   Výstup: počet zkopírovaných vzorků.
+ * @param seg     Výstup: segment zachycení.
+ * @return Data (vlastní volající, g_free), NULL = nic.
+ */
+static uint8_t *_ac_copy_sdl_shifted(uint64_t from, uint64_t to, int64_t shift, size_t *rs,
+                                     uint64_t *out_seq, uint64_t *out_n, unsigned *seg) {
+    const int64_t f = (int64_t) from + shift, t = (int64_t) to + shift;
+    *out_seq = 0;
+    *out_n = 0;
+    if (t <= 0 || t <= f) return NULL;
+    uint64_t q = 0;
+    uint8_t *d = _ac_copy_range(AUDIO_CAPTURE_STREAM_PCM_SDL, (uint64_t) ((f > 0) ? f : 0), (uint64_t) t, rs, &q, out_n, seg);
+    *out_seq = (uint64_t) ((int64_t) q - shift);
+    return d;
+}
+
+/**
+ * @brief Konec intervalu [from, from + count) nasycený na INT64_MAX.
+ *
+ * Meze intervalů a indexy se v odpovědích MCP zapisují jako znaménkové
+ * celé číslo JSON (gint64); konec požadavku, který by INT64_MAX překročil
+ * (např. `samples` = INT64_MAX od nenulového začátku), se proto nasytí
+ * stejně jako konec intervalu snímků `frame_range.requested`. Nasycený
+ * konec leží za každým drženým vzorkem, výsledek kopie se tím nemění.
+ *
+ * @param from  Začátek intervalu (libovolný; nad INT64_MAX vrátí INT64_MAX).
+ * @param count Délka intervalu.
+ * @return min(from + count, INT64_MAX) bez přetečení.
+ */
+static uint64_t _ac_sat_end(uint64_t from, uint64_t count) {
+    const uint64_t lim = (uint64_t) INT64_MAX;
+    if (from >= lim || count > lim - from) return lim;
+    return from + count;
+}
+
+/**
+ * @brief Objekt `frame_range` odpovědi audio_capture_pcm (výřez podle snímků).
+ *
+ * `requested` [frame_from, frame_from + frames), `returned` [první, konec)
+ * skutečně pokrytých snímků, `closed_frames` (počet uzavřených snímků =
+ * číslo dosud otevřeného), `held_from` (nejstarší snímek s drženou
+ * hranicí), `status` "complete" / "partial" / "empty" a `reasons` (pole
+ * kódů, prázdné u "complete"): "no_closed_frames",
+ * "start_after_last_closed_frame", "end_after_last_closed_frame",
+ * "start_boundary_not_held". `status` a `reasons` popisují jen dostupnost
+ * HRANIC snímků (index hranic).
+ *
+ * Konce `requested` a `samples_requested` jsou nasycené na INT64_MAX
+ * (_ac_sat_end()), takže v JSON nikdy nevyjde záporné číslo.
+ *
+ * Dostupnost ZVUKU vrácených snímků zvlášť: `samples_requested` [od, do)
+ * je okno vzorků podle hranic (u `samples` od začátku prvního snímku),
+ * `samples_held` [od, do) jeho část, kterou PCM ring v okamžiku kopie
+ * držel (před stropem `max_bytes`), `audio_status` "complete" (okno celé
+ * v ringu), "partial" (část okna přepsaná nebo ještě nezachycená),
+ * "lost" (ani jeden vzorek okna se nedrží) nebo "none" (okno je prázdné,
+ * např. snímek ještě neuzavřený) a `audio_reasons`: "pcm_overwritten"
+ * (začátek okna ring už přepsal), "pcm_not_captured" (konec okna je za
+ * posledním zachyceným vzorkem).
+ *
+ * @param r      Výsledek audio_capture_frame_range().
+ * @param first  Požadovaný první snímek.
+ * @param frames Požadovaný počet snímků.
+ * @param s_from Začátek okna vzorků.
+ * @param s_to   Konec okna vzorků (bez).
+ * @param c      Výsledek audio_capture_stream_copy_window() pro toto okno.
+ * @return Nový objekt (vlastní volající).
+ */
+static JsonObject *_ac_frame_range_json(const st_AUDIO_CAPTURE_FRAME_RANGE *r, uint64_t first, uint64_t frames,
+                                        uint64_t s_from, uint64_t s_to, const st_AUDIO_CAPTURE_STREAM_COPY *c) {
+    JsonObject *o = json_object_new();
+    const uint64_t last = _ac_sat_end(first, frames);
+    JsonArray *rq = json_array_new();
+    json_array_add_int_element(rq, (gint64) first);
+    json_array_add_int_element(rq, (gint64) last);
+    json_object_set_array_member(o, "requested", rq);
+    JsonArray *rt = json_array_new();
+    json_array_add_int_element(rt, (gint64) r->frame_from);
+    json_array_add_int_element(rt, (gint64) r->frame_to);
+    json_object_set_array_member(o, "returned", rt);
+    json_object_set_int_member(o, "closed_frames", (gint64) r->closed_frames);
+    json_object_set_int_member(o, "held_from", (gint64) r->held_from);
+    const char *status = (r->frame_to <= r->frame_from) ? "empty" : (r->flags ? "partial" : "complete");
+    json_object_set_string_member(o, "status", status);
+    JsonArray *why = json_array_new();
+    if (r->flags & AUDIO_CAPTURE_RANGE_NO_FRAMES) json_array_add_string_element(why, "no_closed_frames");
+    if (r->flags & AUDIO_CAPTURE_RANGE_START_NOT_CLOSED) json_array_add_string_element(why, "start_after_last_closed_frame");
+    if (r->flags & AUDIO_CAPTURE_RANGE_END_NOT_CLOSED) json_array_add_string_element(why, "end_after_last_closed_frame");
+    if (r->flags & AUDIO_CAPTURE_RANGE_START_NOT_HELD) json_array_add_string_element(why, "start_boundary_not_held");
+    json_object_set_array_member(o, "reasons", why);
+    /* zvuk okna: průnik s drženým PCM spočtený pod zámkem spolu s kopií */
+    JsonArray *sq = json_array_new();
+    json_array_add_int_element(sq, (gint64) s_from);
+    json_array_add_int_element(sq, (gint64) s_to);
+    json_object_set_array_member(o, "samples_requested", sq);
+    JsonArray *sh = json_array_new();
+    json_array_add_int_element(sh, (gint64) c->held_seq);
+    json_array_add_int_element(sh, (gint64) (c->held_seq + c->held_count));
+    json_object_set_array_member(o, "samples_held", sh);
+    const uint64_t span = (s_to > s_from) ? s_to - s_from : 0u;
+    const char *audio = (span == 0) ? "none" : (c->held_count == span) ? "complete"
+                      : (c->held_count == 0) ? "lost" : "partial";
+    json_object_set_string_member(o, "audio_status", audio);
+    JsonArray *aw = json_array_new();
+    if (span && s_from < c->first_seq) json_array_add_string_element(aw, "pcm_overwritten");
+    if (span && s_to > c->next_seq) json_array_add_string_element(aw, "pcm_not_captured");
+    json_object_set_array_member(o, "audio_reasons", aw);
+    return o;
 }
 
 /**
@@ -18693,6 +19314,67 @@ static GArray *_ac_psg_notes(uint64_t first, uint64_t last, bool stereo, bool *i
  * Response: frames, fps, platforma, kanály, sound_spans / silent_spans,
  * channels (po kanálech), psg_notes, ctc0 (histogram intervalů a odhad),
  * ref_vs_sdl. Bez paměti zachycení nebo bez snímků => EMU_ERROR.
+ *
+ * `ref_vs_sdl.window` [od, do) je okno zvolených snímků v indexech vzorků
+ * reference z uložených hranic snímků (`ref_first`, `ref_samples` záznamů,
+ * stejné indexy jako audio_capture_pcm s `frame_from`; okna sousedních
+ * rozsahů na sebe navazují). Porovnávají se jen dvojice (reference i, SDL i + lag), které
+ * oba PCM ringy v tomto okně skutečně drží: `from_sample` je první
+ * společný index reference, `compared_samples` počet dvojic (nejvýš
+ * AC_COMPARE_WINDOW od `from_sample`); vzorek mimo okno ani z přepsaného
+ * úseku se nezapočítá. S pevným `lag_frames` jde o dvojice při tomto
+ * posunu; při hledání posunu (`lag_frames` -1) začíná úsek prvním
+ * indexem drženým v obou proudech (posun 0) a posun se hledá jen od něj
+ * (audio_compare(); `lag_ambiguous` i u krátkého nebo konstantního úseku
+ * a u stejně dobrých minim). Když reference v okně ještě vzorky drží, ale
+ * výstup už jen od indexu za nimi (nejstarší část paměti), posun se
+ * neodhaduje: "no_overlap" s vlastním `reason`, `fixed_lag_min_samples`
+ * (nejmenší posun s aspoň jednou společnou dvojicí) a `fixed_lag_min_frames`
+ * (nejmenší pevný `lag_frames` 1..60 s dvojicemi, jinak null; větší
+ * hodnoty dvojice mít nemusí).
+ * `worst_frames` [[snímek, diff_rms], ...] (nejvýš 5, sestupně; tvar
+ * vydané verze) hodnotí každý snímek z průniku jeho vzorků s porovnaným
+ * úsekem, i když snímek začíná před ním; `worst_frames_detail` jsou tytéž
+ * snímky v témž pořadí jako objekty {frame, diff_rms, compared_samples}
+ * (počet porovnaných dvojic snímku).
+ *
+ * `ref_vs_sdl.status`: "ok" (porovnáno), "no_overlap" (společné dvojice
+ * v okně nejsou, `reason` řekne, který proud chybí; nikdy číslo z jiného
+ * úseku) nebo "not_comparable": některý snímek okna, snímek před ním
+ * nebo snímek v dosahu posunu (viz níže) běžel vlastní rychlostí (délka
+ * nebo začátek snímku jinde než jmenovitě o víc než 1/1000 snímku), takže
+ * reference (emulovaný čas) a SDL cesta (jeden blok na snímek) mají
+ * v porovnávaném úseku jiné časové měřítko; místo
+ * diff_rms pak `error`, `reason`, `frames_off_nominal`, `nominal_frame_ticks`
+ * a `sdl_minus_ref_samples` (posun indexů na začátku okna). Bez čísel má
+ * `ref_vs_sdl` vždy `error` (no_overlap i not_comparable), jako ve vydané
+ * verzi, kde `status` ještě nebyl.
+ *
+ * Časová základna v dosahu posunu (_ac_timescale_reach()): stejné pravidlo
+ * délky snímku (1/1000) platí i pro snímky za oknem, do kterých sahá pevný
+ * `lag_frames` nebo které může prohledat hledání posunu (celý rozsah
+ * `max_lag_frames`, ne jen nalezený posun - jinak by odhad mohl skončit na
+ * posunu přes jinou časovou základnu). Snímek s vlastní rychlostí v dosahu =>
+ * "not_comparable" s `error` jako u okna, `reason`, `frames_off_nominal`
+ * (snímky dosahu mimo jmenovitou délku), `first_off_nominal_frame`,
+ * `nominal_frame_ticks`, `sdl_minus_ref_samples` a `sdl_missing_blocks`, bez
+ * čísel a bez `window`; menší `max_lag_frames` nebo pevný posun, jehož dosah
+ * končí před tímto snímkem, porovnat jde. Změna rychlosti za dosahem výsledek
+ * neovlivní. Vyhodnotí se před návazností (obecnější příčina). Omezení: vzorky
+ * SDL za posledním uloženým záznamem snímku (otevřený snímek živého zachycení,
+ * zbytek SDL po zastavení) délku snímku ještě nemají a tato kontrola je
+ * nepokrývá; porovnají se jako dosud.
+ *
+ * Návaznost SDL cesty (_ac_sdl_continuity()): v porovnávaném úseku reference
+ * i v části za ním, do které sahá pevný nebo hledaný posun, se z uložených
+ * hranic snímků (sdl_first, sdl_samples) ověří stálý posun proudů. Chybí-li
+ * tam bloky SDL (zvukové zařízení je v MAX SPEED nevyžádalo), je výsledek
+ * "not_comparable" s `error`, `reason`, `sdl_shift_frame` (první snímek se
+ * změněným posunem), `sdl_empty_frames` a `sdl_minus_ref_samples`, bez čísel
+ * a bez `window`. Souvislý úsek po mezeře se porovná se SDL ze skutečného
+ * začátku svého prvního snímku (posun sdl_first - ref_first, když přesahuje
+ * polovinu bloku; jinak 0 jako dosud). `sdl_from_sample` u "ok" = první
+ * porovnaný index proudu SDL.
  */
 static en_MCP_DISPATCH_RESULT _handle_audio_capture_summary(const st_JSONL_MESSAGE *req,
                                                             char **out_response) {
@@ -18756,6 +19438,9 @@ static en_MCP_DISPATCH_RESULT _handle_audio_capture_summary(const st_JSONL_MESSA
     json_object_set_string_member(resp, "platform", MZARCH_NAME);
     json_object_set_int_member(resp, "fps", (gint64) VIDEO_SCREENS_PER_SEC);
     json_object_set_int_member(resp, "gdg_clk_hz", (gint64) GDGCLK_BASE);
+    /* skutečný čas (podle krystalu): Hz, us a vzorky souhrnu se počítají z něj */
+    json_object_set_double_member(resp, "fps_real", _ac_round(GDGCLK_REAL_FPS, 6));
+    json_object_set_int_member(resp, "real_clk_hz", (gint64) GDGCLK_REAL_TICKS_PER_SEC);
     json_object_set_int_member(resp, "segment", (gint64) seg);
     json_object_set_boolean_member(resp, "live", st.pending || st.active);
     json_object_set_boolean_member(resp, "stereo", st.stereo);
@@ -18806,7 +19491,7 @@ static en_MCP_DISPATCH_RESULT _handle_audio_capture_summary(const st_JSONL_MESSA
             if (x->max_level > maxl) maxl = x->max_level;
             if (x->edges) {
                 active++;
-                if (fr[i].len_ticks) hz[nh++] = (double) x->edges / 2.0 / ((double) fr[i].len_ticks / (double) GDGCLK_BASE);
+                if (fr[i].len_ticks) hz[nh++] = (double) x->edges / 2.0 / ((double) fr[i].len_ticks / (double) GDGCLK_REAL_TICKS_PER_SEC);
             }
         }
         JsonObject *o = json_object_new();
@@ -18837,7 +19522,7 @@ static en_MCP_DISPATCH_RESULT _handle_audio_capture_summary(const st_JSONL_MESSA
         if (o->n.noise) {
             json_object_set_string_member(n, "note", "noise");
         } else {
-            double f = audio_psg_tone_hz(o->n.divider, GDGCLK_BASE, GDGCLK2CPU_DIVIDER);
+            double f = audio_psg_tone_hz(o->n.divider, GDGCLK_REAL_TICKS_PER_SEC, GDGCLK2CPU_DIVIDER);
             int pitch = 0, cents = 0;
             char nm[8];
             audio_hz_to_midi(f, &pitch, &cents);
@@ -18874,13 +19559,13 @@ static en_MCP_DISPATCH_RESULT _handle_audio_capture_summary(const st_JSONL_MESSA
             if (l->src != 0 || l->frame < first) continue;
             if (l->frame > last) break;
             edges++;
-            if (have_prev && l->t > prev_t) audio_hist_add(hist, (double) (l->t - prev_t) * 1e6 / (double) GDGCLK_BASE);
+            if (have_prev && l->t > prev_t) audio_hist_add(hist, (double) (l->t - prev_t) * 1e6 / (double) GDGCLK_REAL_TICKS_PER_SEC);
             prev_t = l->t;
             have_prev = true;
         }
         g_free(ld);
         double share = 0.0;
-        double secs = (double) ticks_total / (double) GDGCLK_BASE;
+        double secs = (double) ticks_total / (double) GDGCLK_REAL_TICKS_PER_SEC;
         JsonObject *c0 = json_object_new();
         json_object_set_int_member(c0, "edges", (gint64) edges);
         JsonArray *ha = json_array_new();
@@ -18904,53 +19589,227 @@ static en_MCP_DISPATCH_RESULT _handle_audio_capture_summary(const st_JSONL_MESSA
     /* Reference vs SDL cesta (potřebuje oba PCM ringy). */
     const st_AUDIO_CAPTURE_STREAM_INFO *pr = &st.streams[AUDIO_CAPTURE_STREAM_PCM_REFERENCE];
     const st_AUDIO_CAPTURE_STREAM_INFO *ps = &st.streams[AUDIO_CAPTURE_STREAM_PCM_SDL];
-    if (pr->present && ps->present) {
-        uint64_t spf = AUDIO_CAPTURE_WAV_RATE / VIDEO_SCREENS_PER_SEC;
-        uint64_t s0 = _ac_sample_at(fr[0].t, st.origin_ticks);
-        uint64_t s1 = _ac_sample_at(fr[nfr - 1].t + fr[nfr - 1].len_ticks, st.origin_ticks);
-        if (s1 > s0 + AC_COMPARE_WINDOW) s1 = s0 + AC_COMPARE_WINDOW;
-        uint64_t max_lag = (lag_frames >= 0 ? (uint64_t) lag_frames : (uint64_t) max_lag_frames) * spf;
+    /* Časová měřítka proudů: reference má na snímek vzorky jeho emulovaného času,
+     * SDL cesta jeden blok (881 / 735 vzorků) bez ohledu na rychlost. Jedno okno
+     * z emulovaného času měří v obou proudech totéž místo jen tehdy, když všechny
+     * snímky okna mají jmenovitou délku a všechny snímky od začátku zachycení
+     * také (začátek prvního snímku okna = jeho číslo krát jmenovitá délka).
+     * Konec snímku zachycení je poslední krok PSG (nejvýš PSG_DIVIDER - 1 taktů
+     * před koncem synchronizační události), proto tolerance 1/1000 snímku
+     * (PAL 354 taktů): je nad tímto posunem a hluboko pod nejmenším rozdílem
+     * vlastní rychlosti (1 % snímku, PAL 3 544 taktů); posun se nesčítá. */
+    const uint64_t ts_tol = (uint64_t) VIDEO_SCREEN_TICKS / 1000u;
+    uint64_t ts_offnominal = 0;
+    for (uint64_t i = 0; i < nfr; i++) {
+        const uint64_t len = fr[i].len_ticks;
+        const uint64_t dev = (len > VIDEO_SCREEN_TICKS) ? len - VIDEO_SCREEN_TICKS : VIDEO_SCREEN_TICKS - len;
+        if (dev > ts_tol) ts_offnominal++;
+    }
+    const uint64_t ts_want = first * (uint64_t) VIDEO_SCREEN_TICKS;
+    const uint64_t ts_rel = (fr[0].t >= st.origin_ticks) ? fr[0].t - st.origin_ticks : UINT64_MAX;
+    const bool ts_start_nominal = (ts_rel != UINT64_MAX)
+                                  && (((ts_rel > ts_want) ? ts_rel - ts_want : ts_want - ts_rel) <= ts_tol);
+    if (pr->present && ps->present && (ts_offnominal > 0 || !ts_start_nominal)) {
+        /* Vlastní rychlost: okna se v proudech časově neshodují; místo zavádějícího čísla vysvětlení. */
+        JsonObject *rv = json_object_new();
+        json_object_set_string_member(rv, "status", "not_comparable");
+        /* `error` jako u no_overlap: klient vydané verze pozná neúspěch podle něj (bez čísel) */
+        json_object_set_string_member(rv, "error", "reference and output path have a different time scale in this range");
+        json_object_set_string_member(rv, "reason",
+            ts_offnominal > 0
+                ? "frames in this range ran at a custom speed: the reference holds the emulated time of each frame, "
+                  "the output path one block per frame, so one sample window does not cover the same sound in both"
+                : "earlier frames of the capture ran at a custom speed: the same sample index points to a different "
+                  "time in the reference and in the output path");
+        json_object_set_int_member(rv, "frames_off_nominal", (gint64) ts_offnominal);
+        json_object_set_int_member(rv, "nominal_frame_ticks", (gint64) VIDEO_SCREEN_TICKS);
+        json_object_set_int_member(rv, "sdl_minus_ref_samples", (gint64) fr[0].sdl_first - (gint64) fr[0].ref_first);
+        json_object_set_int_member(rv, "sdl_missing_blocks",
+                                   (gint64) ((st.frames > st.sdl_blocks) ? st.frames - st.sdl_blocks : 0));
+        json_object_set_object_member(resp, "ref_vs_sdl", rv);
+    } else if (pr->present && ps->present) {
+        /* vzorků na snímek podle krystalu (zlomek; na celé vzorky se zaokrouhluje až výsledek) */
+        const double spf = (double) AUDIO_CAPTURE_WAV_RATE * (double) VIDEO_SCREEN_TICKS / (double) GDGCLK_REAL_TICKS_PER_SEC;
+        /* Okno zvolených snímků v souřadnicích reference z uložených hranic snímků
+         * (ref_first, ref_samples; stejné indexy jako u audio_capture_pcm, žádný přepočet
+         * z taktů). Při jmenovité rychlosti má SDL cesta tytéž indexy, posun `lag` se k nim
+         * přičítá. Porovnávají se jen dvojice, které
+         * oba proudy v okně skutečně drží: začátek se posune na první společný vzorek
+         * (podle stavu ringů; kopie pod zámkem případný další posun ringu ořízne), teprve
+         * od něj platí strop AC_COMPARE_WINDOW. Kopie nikdy nepřidá vzorek za koncem okna. */
+        const uint64_t w0 = fr[0].ref_first;
+        const uint64_t w1 = _ac_frame_ref_end(&fr[nfr - 1]);
+        const bool fixed = (lag_frames >= 0);
+        const uint64_t max_lag = _ac_frames_to_samples(fixed ? (uint64_t) lag_frames : (uint64_t) max_lag_frames);
+        const uint64_t ref_lo = (w0 > pr->first_seq) ? w0 : pr->first_seq;
+        /* Návaznost SDL z uložených hranic (sdl_first, sdl_samples záznamů): posun
+         * proudů od začátku porovnávaného úseku. Po vynechaných blocích (MAX SPEED se
+         * zařízením) je SDL vůči referenci posunutá o celé bloky; souvislý úsek se pak
+         * mapuje přes skutečný posun jeho prvního snímku (shift), ne přes index reference.
+         * Snímky za oknem, do kterých zasahuje pevný nebo hledaný posun: záznamy navíc. */
+        size_t xrs = 0;
+        uint64_t xseq = 0, nx = 0;
+        unsigned xseg = 0;
+        const uint64_t extra = (uint64_t) (fixed ? lag_frames : max_lag_frames) + 1u;
+        uint8_t *xdata = (last + 1u < fi->next_seq)
+                         ? _ac_copy_range(AUDIO_CAPTURE_STREAM_FRAMES, last + 1u, last + 1u + extra, &xrs, &xseq, &nx, &xseg)
+                         : NULL;
+        if (!xdata || xrs != sizeof(st_AUDIO_CAPTURE_FRAME_REC) || xseq != last + 1u || xseg != seg) nx = 0;
+        const st_AUDIO_CAPTURE_FRAME_REC *fx = (const st_AUDIO_CAPTURE_FRAME_REC *) xdata;
+        st_AC_SDL_CONT cont;
+        _ac_sdl_continuity(fr, nfr, fx, nx, first, ref_lo, w1, &cont);
+        const int64_t shift = cont.shift;
+        /* první a za posledním drženým vzorkem SDL v indexech reference (po mapování) */
+        const uint64_t ps_first = ((int64_t) ps->first_seq - shift > 0) ? (uint64_t) ((int64_t) ps->first_seq - shift) : 0u;
+        const uint64_t ps_next = ((int64_t) ps->next_seq - shift > 0) ? (uint64_t) ((int64_t) ps->next_seq - shift) : 0u;
+        uint64_t s0 = ref_lo;
+        /* SDL index i + lag (pevný posun) nebo i (hledání posunu od 0) musí být držený */
+        const uint64_t sdl_lo = fixed ? ((ps_first > max_lag) ? ps_first - max_lag : 0u) : ps_first;
+        if (sdl_lo > s0) s0 = sdl_lo;
+        uint64_t s1 = w1;
+        if (s1 > s0 && s1 - s0 > AC_COMPARE_WINDOW) s1 = s0 + AC_COMPARE_WINDOW;
+        /* porovnávaný úsek reference i s dosahem posunu: v něm se posun proudů nesmí změnit */
+        if (s0 < s1) _ac_sdl_continuity(fr, nfr, fx, nx, first, ref_lo, s1 + max_lag, &cont);
+        else cont.ok = true;                      /* bez vzorků reference rozhodne no_overlap */
+        /* Časová základna i v dosahu posunu: délka snímků okna je ověřená výše, snímky za
+         * oknem, do kterých sahá pevný posun nebo které může prohledat hledání posunu (celý
+         * rozsah max_lag_frames), se ověří stejným pravidlem 1/1000. */
+        st_AC_TIMESCALE_REACH tsr;
+        memset(&tsr, 0, sizeof(tsr));
+        if (s0 < s1) _ac_timescale_reach(fr, nfr, fx, nx, first, ref_lo, s1 + max_lag, shift, ts_tol, &tsr);
         size_t r1 = 0, r2 = 0;
         uint64_t q1 = 0, n1 = 0, q2 = 0, n2 = 0;
         unsigned g1 = 0, g2 = 0;
-        uint8_t *ref = _ac_copy_range(AUDIO_CAPTURE_STREAM_PCM_REFERENCE, s0, s1, &r1, &q1, &n1, &g1);
-        uint8_t *sdl = _ac_copy_range(AUDIO_CAPTURE_STREAM_PCM_SDL, q1, q1 + n1 + max_lag, &r2, &q2, &n2, &g2);
+        uint8_t *ref = (s0 < s1 && cont.ok && tsr.off_nominal == 0)
+                       ? _ac_copy_range(AUDIO_CAPTURE_STREAM_PCM_REFERENCE, s0, s1, &r1, &q1, &n1, &g1) : NULL;
+        uint8_t *sdl = NULL;
+        /* Společné dvojice: začátek c a délky obou úseků od c; lag_buf = posun uvnitř bufferů. */
+        uint64_t c = q1, na = 0, nb = 0;
+        int lag_buf = 0;
+        if (ref && n1 > 0) {
+            if (fixed) {
+                sdl = _ac_copy_sdl_shifted(q1 + max_lag, q1 + n1 + max_lag, shift, &r2, &q2, &n2, &g2);
+                na = nb = sdl ? audio_capture_lag_overlap(q1, n1, q2, n2, max_lag, &c) : 0u;
+            } else {
+                sdl = _ac_copy_sdl_shifted(q1, q1 + n1 + max_lag, shift, &r2, &q2, &n2, &g2);
+                c = (q2 > q1) ? q2 : q1;
+                if (sdl && c < q1 + n1 && c < q2 + n2) {
+                    na = q1 + n1 - c;
+                    nb = q2 + n2 - c;
+                }
+            }
+        }
+        if (na == 0 || nb == 0 || g2 != g1) na = nb = 0;
+        /* pevný posun: SDL buffer začíná na c + lag, dvojice jsou ve stejném indexu bufferu */
+        const int16_t *refp = na ? (const int16_t *) ref + 2u * (size_t) (c - q1) : NULL;
+        const int16_t *sdlp = na ? (const int16_t *) sdl + 2u * (size_t) (fixed ? c + max_lag - q2 : c - q2) : NULL;
         JsonObject *rv = json_object_new();
         st_AUDIO_COMPARE cmp;
-        bool ok = ref && sdl && n1 > 0 && q2 == q1;
-        if (ok && lag_frames >= 0) {
-            audio_diff((const int16_t *) ref, n1, (const int16_t *) sdl, n2, (int) max_lag, 0, n1, &cmp);
+        bool ok = (na > 0);
+        if (tsr.off_nominal > 0) {
+            /* Dosah posunu zasahuje do snímku s vlastní rychlostí: číslo by srovnávalo proudy
+             * s jiným časovým měřítkem (vyhodnotí se před návazností, je to obecnější příčina). */
+            json_object_set_string_member(rv, "status", "not_comparable");
+            json_object_set_string_member(rv, "error", "reference and output path have a different time scale in this range");
+            json_object_set_string_member(rv, "reason",
+                fixed
+                    ? "a frame that the fixed lag reaches ran at a custom speed: from first_off_nominal_frame on "
+                      "the reference holds the emulated time of each frame, the output path one block per frame, "
+                      "so the same index pair would compare different moments; a smaller lag_frames whose reach "
+                      "ends before that frame can be compared"
+                    : "a frame that the delay search can reach (max_lag_frames) ran at a custom speed: from "
+                      "first_off_nominal_frame on the reference holds the emulated time of each frame, the output "
+                      "path one block per frame, so the same index pair would compare different moments; a smaller "
+                      "max_lag_frames or a fixed lag_frames whose reach ends before that frame can be compared");
+            json_object_set_int_member(rv, "frames_off_nominal", (gint64) tsr.off_nominal);
+            json_object_set_int_member(rv, "first_off_nominal_frame", (gint64) tsr.first_frame);
+            json_object_set_int_member(rv, "nominal_frame_ticks", (gint64) VIDEO_SCREEN_TICKS);
+            json_object_set_int_member(rv, "sdl_minus_ref_samples", (gint64) cont.delta);
+            json_object_set_int_member(rv, "sdl_missing_blocks",
+                                       (gint64) ((st.frames > st.sdl_blocks) ? st.frames - st.sdl_blocks : 0));
+            json_object_set_object_member(resp, "ref_vs_sdl", rv);
+            g_free(ref);
+            g_free(sdl);
+            g_free(xdata);
+            g_free(fdata);
+            return _ok_response(req_id, resp, out_response);
+        }
+        if (!cont.ok) {
+            /* SDL cesta v úseku nenavazuje (vynechané bloky): číslo by srovnávalo jiný zvuk */
+            json_object_set_string_member(rv, "status", "not_comparable");
+            json_object_set_string_member(rv, "error",
+                "the output path does not follow the reference continuously in this range");
+            json_object_set_string_member(rv, "reason",
+                "output path blocks are missing in the compared range or in the part the delay reaches "
+                "(dropped by the audio device in MAX SPEED): from "
+                "sdl_shift_frame on the output path is shifted against the reference, so the same index pair "
+                "would compare different moments");
+            json_object_set_int_member(rv, "sdl_shift_frame", (gint64) cont.shift_frame);
+            json_object_set_int_member(rv, "sdl_empty_frames", (gint64) cont.empty_frames);
+            json_object_set_int_member(rv, "sdl_minus_ref_samples", (gint64) cont.delta);
+            json_object_set_int_member(rv, "sdl_missing_blocks",
+                                       (gint64) ((st.frames > st.sdl_blocks) ? st.frames - st.sdl_blocks : 0));
+            json_object_set_object_member(resp, "ref_vs_sdl", rv);
+            g_free(ref);
+            g_free(sdl);
+            g_free(xdata);
+            g_free(fdata);
+            return _ok_response(req_id, resp, out_response);
+        }
+        if (ok && fixed) {
+            audio_diff(refp, (size_t) na, sdlp, (size_t) nb, 0, 0, (size_t) na, &cmp);
+            cmp.lag = (int) max_lag;
             ok = cmp.compared > 0;
         } else if (ok) {
-            ok = audio_compare((const int16_t *) ref, n1, (const int16_t *) sdl, n2, (int) max_lag, 0, &cmp);
+            ok = audio_compare(refp, (size_t) na, sdlp, (size_t) nb, (int) max_lag, 0, &cmp);
+            lag_buf = cmp.lag;
         }
+        JsonArray *wa = json_array_new();
+        json_array_add_int_element(wa, (gint64) w0);
+        json_array_add_int_element(wa, (gint64) w1);
+        json_object_set_array_member(rv, "window", wa);
         if (ok) {
+            json_object_set_string_member(rv, "status", "ok");
             json_object_set_int_member(rv, "lag_samples", cmp.lag);
-            json_object_set_double_member(rv, "lag_frames", _ac_round((double) cmp.lag / (double) spf, 2));
+            json_object_set_double_member(rv, "lag_frames", _ac_round((double) cmp.lag / spf, 2));
             json_object_set_boolean_member(rv, "lag_searched", lag_frames < 0);
             /* Bez nástupu nebo změny hlasitosti v okně (jen ustálený tón) posun
              * z dat určit nejde; lag_samples pak může být o periody tónu vedle. */
             json_object_set_boolean_member(rv, "lag_ambiguous", lag_frames < 0 && cmp.lag_ambiguous);
             json_object_set_int_member(rv, "compared_samples", (gint64) cmp.compared);
-            json_object_set_int_member(rv, "from_sample", (gint64) q1);
+            json_object_set_int_member(rv, "from_sample", (gint64) c);
+            /* první porovnaný vzorek SDL (index proudu SDL, po vynechaných blocích přes skutečný posun) */
+            json_object_set_int_member(rv, "sdl_from_sample", (gint64) c + (gint64) cmp.lag + (gint64) shift);
             json_object_set_double_member(rv, "diff_rms", _ac_round(cmp.diff_rms, 5));
             json_object_set_double_member(rv, "diff_max", _ac_round(cmp.diff_max, 5));
             json_object_set_double_member(rv, "reference_rms", _ac_round(cmp.a_rms, 5));
-            /* Nejhorší snímky porovnaného úseku. */
+            /* Nejhorší snímky porovnaného úseku [c, c + compared): každý snímek se hodnotí
+             * z průniku svého intervalu vzorků (uložené hranice) s tímto úsekem, tedy i snímek,
+             * jehož začátek je před úsekem (přepsaný začátek) nebo konec za ním (strop 2 s).
+             * `worst_frames` zůstává ve tvaru [snímek, diff_rms] (formát vydané verze, klienti
+             * rozbalují dvojice); `worst_frames_detail` je v témž pořadí a navíc nese počet
+             * porovnaných dvojic snímku (u částečně pokrytého menší než délka snímku). */
             JsonArray *worst = json_array_new();
+            JsonArray *worst_detail = json_array_new();
             double best[5] = { -1, -1, -1, -1, -1 };
-            uint64_t bf[5] = { 0 };
+            uint64_t bf[5] = { 0 }, bn[5] = { 0 };
+            const uint64_t cend = c + cmp.compared;
             for (uint64_t i = 0; i < nfr; i++) {
-                uint64_t a = _ac_sample_at(fr[i].t, st.origin_ticks);
-                if (a < q1) continue;
-                if (a >= q1 + cmp.compared) break;
+                /* hranice snímku z uložených indexů (jako audio_capture_pcm), ne z taktů */
+                const uint64_t a = fr[i].ref_first;
+                const uint64_t e = _ac_frame_ref_end(&fr[i]);
+                if (a >= cend) break;
+                const uint64_t lo = (a > c) ? a : c;
+                const uint64_t hi = (e < cend) ? e : cend;
+                if (hi <= lo) continue;
                 st_AUDIO_COMPARE d;
-                audio_diff((const int16_t *) ref, n1, (const int16_t *) sdl, n2, cmp.lag, (size_t) (a - q1), spf, &d);
+                audio_diff(refp, (size_t) na, sdlp, (size_t) nb, lag_buf, (size_t) (lo - c), (size_t) (hi - lo), &d);
                 for (int k = 0; k < 5; k++) {
                     if (d.compared && d.diff_rms > best[k]) {
-                        for (int m = 4; m > k; m--) { best[m] = best[m - 1]; bf[m] = bf[m - 1]; }
+                        for (int m = 4; m > k; m--) { best[m] = best[m - 1]; bf[m] = bf[m - 1]; bn[m] = bn[m - 1]; }
                         best[k] = d.diff_rms;
                         bf[k] = first + i;
+                        bn[k] = d.compared;
                         break;
                     }
                 }
@@ -18960,16 +19819,51 @@ static en_MCP_DISPATCH_RESULT _handle_audio_capture_summary(const st_JSONL_MESSA
                 json_array_add_int_element(w, (gint64) bf[k]);
                 json_array_add_double_element(w, _ac_round(best[k], 5));
                 json_array_add_array_element(worst, w);
+                JsonObject *wd = json_object_new();
+                json_object_set_int_member(wd, "frame", (gint64) bf[k]);
+                json_object_set_double_member(wd, "diff_rms", _ac_round(best[k], 5));
+                json_object_set_int_member(wd, "compared_samples", (gint64) bn[k]);
+                json_array_add_object_element(worst_detail, wd);
             }
             json_object_set_array_member(rv, "worst_frames", worst);
+            json_object_set_array_member(rv, "worst_frames_detail", worst_detail);
         } else {
+            json_object_set_string_member(rv, "status", "no_overlap");
             json_object_set_string_member(rv, "error", "reference and output path samples do not overlap in this range");
+            /* Hledání posunu začíná na indexu drženém v obou proudech (posun 0). Když reference
+             * v okně ještě něco drží, ale výstup už jen od indexu za touto částí (nejstarší
+             * část paměti: zvuk téhož okamžiku je ve výstupu až po zpoždění), dvojice existují
+             * jen při kladném posunu. Posun se pak NEodhaduje (úsek je kratší než zpoždění
+             * výstupu, odhad by nebyl spolehlivý); odpověď řekne nejmenší pevný posun s dvojicemi. */
+            const uint64_t ref_hi = (pr->next_seq < w1) ? pr->next_seq : w1;
+            if (!fixed && ref_lo < ref_hi && ps_first >= ref_hi) {
+                const uint64_t min_lag = ps_first - (ref_hi - 1u);
+                json_object_set_string_member(rv, "reason",
+                    "no start for the delay search: the output path no longer holds the samples at the indexes "
+                    "of the held reference samples of this range (delay 0), it holds only later ones; "
+                    "the fixed lag_frames given in fixed_lag_min_frames is the smallest that pairs them with "
+                    "held output path samples (larger ones may run past the held output path)");
+                json_object_set_int_member(rv, "fixed_lag_min_samples", (gint64) min_lag);
+                gint64 kmin = -1;
+                for (gint64 k = 1; k <= 60 && kmin < 0; k++) {
+                    const uint64_t l = _ac_frames_to_samples((uint64_t) k);
+                    if (l >= min_lag && ps_next > ref_lo && l < ps_next - ref_lo) kmin = k;
+                }
+                if (kmin > 0) json_object_set_int_member(rv, "fixed_lag_min_frames", kmin);
+                else json_object_set_null_member(rv, "fixed_lag_min_frames");
+            } else {
+                json_object_set_string_member(rv, "reason",
+                    (ref_lo >= w1 || (n1 == 0 && sdl_lo <= ref_lo)) ? "the reference samples of this range are no longer held (overwritten) or not captured"
+                              : "the output path samples paired with the held reference samples of this range "
+                                "are no longer held (overwritten) or not captured");
+            }
         }
         json_object_set_int_member(rv, "sdl_missing_blocks",
                                    (gint64) ((st.frames > st.sdl_blocks) ? st.frames - st.sdl_blocks : 0));
         json_object_set_object_member(resp, "ref_vs_sdl", rv);
         g_free(ref);
         g_free(sdl);
+        g_free(xdata);
     } else {
         json_object_set_null_member(resp, "ref_vs_sdl");
         json_object_set_string_member(resp, "ref_vs_sdl_note",
@@ -18989,11 +19883,33 @@ static en_MCP_DISPATCH_RESULT _handle_audio_capture_summary(const st_JSONL_MESSA
  * ("wav_b64" výchozí | "pcm_b64"), `max_bytes` (1024..4 MiB, výchozí
  * 32768 = strop dat před base64).
  *
+ * S `frame_from` jsou začátek i konec přesné indexy zvoleného proudu na
+ * hranicích uzavřených snímků zachycení z indexu hranic, který zachycení
+ * drží po celou dobu uchování PCM (audio_capture_frame_range()), při
+ * jakékoli rychlosti a i po přepsání souhrnů snímků; výřezy po snímcích na
+ * sebe navazují a dva sousední dotazy dají totéž co jeden společný. Co
+ * pokrýt nejde (snímek ještě neuzavřený, hranice už nedržená), se vynechá
+ * a ohlásí v `frame_range` (nikdy odhad z jiného času); `samples` u
+ * prázdného výřezu nic nepřidá. Okno vzorků podle snímku je pevné: vrátí
+ * se jen jeho vzorky, které PCM ring ještě drží (průnik pod zámkem spolu
+ * s kopií, audio_capture_stream_copy_window()), přepsaný začátek se
+ * vynechá a ohlásí v `gap` (jen uvnitř okna) a `frame_range.audio_status`,
+ * zcela přepsané okno dá 0 vzorků; strop `max_bytes` se uplatní až na
+ * zachovaný úsek (`truncated`, pokračování přes `sample_from` =
+ * `next_sample`). Se `sample_from` (kurzor) se přepsaný začátek přeskočí
+ * a vrátí se `samples` vzorků od nejstaršího drženého, jako dosud. Se
+ * `sample_from` a bez `samples` je délka `frames` snímků podle krystalu
+ * (_ac_frames_to_samples()). Všechny parametry jsou do INT64_MAX; konec
+ * okna podle snímku, který by INT64_MAX překročil (`samples` velké), se
+ * nasytí na INT64_MAX (_ac_sat_end(), jako `frame_range.requested`), takže
+ * žádná mez ani index odpovědi není záporný.
+ *
  * Převzorkování je průměrování (analytický náhled); `rate` 44100 se
  * `stereo` vrací bajtově totéž co reference.wav / sdl.wav. Response:
  * source, segment, live, rate, channels, from_sample, samples, frames_out,
- * next_sample, end_of_data, truncated, available [first, next), gap,
- * encoding, data_b64.
+ * next_sample, end_of_data, truncated, available [first, next), gap
+ * (jen u neprázdného požadavku), frame_range (_ac_frame_range_json(), se
+ * `sample_from` null), encoding, data_b64.
  */
 static en_MCP_DISPATCH_RESULT _handle_audio_capture_pcm(const st_JSONL_MESSAGE *req,
                                                         char **out_response) {
@@ -19037,51 +19953,72 @@ static en_MCP_DISPATCH_RESULT _handle_audio_capture_pcm(const st_JSONL_MESSAGE *
     }
 
     /* Začátek a délka ve vzorcích 44100 Hz. */
-    uint64_t spf_num = AUDIO_CAPTURE_WAV_RATE, spf_den = VIDEO_SCREENS_PER_SEC;
     uint64_t from = 0, want = 0;
-    if (iv[0] >= 0) {
+    const bool by_frame = (iv[0] < 0);
+    st_AUDIO_CAPTURE_FRAME_RANGE fr;
+    memset(&fr, 0, sizeof(fr));
+    if (!by_frame) {
         from = (uint64_t) iv[0];
+        /* délka `frames` podle krystalu (zlomkový počet vzorků na snímek, bez přetečení) */
+        want = (iv[2] > 0) ? (uint64_t) iv[2] : _ac_frames_to_samples((uint64_t) iv[3]);
     } else {
-        /* Začátek snímku z jeho souhrnu (přesný čas), jinak podle fps. */
-        st_AUDIO_CAPTURE_STREAM_COPY c;
-        audio_capture_stream_copy(AUDIO_CAPTURE_STREAM_FRAMES, (uint64_t) iv[1], 1, sizeof(st_AUDIO_CAPTURE_FRAME_REC), &c);
-        if (c.data_count == 1 && c.data_seq == (uint64_t) iv[1]) {
-            from = _ac_sample_at(((const st_AUDIO_CAPTURE_FRAME_REC *) c.data)->t, st.origin_ticks);
-        } else {
-            from = (uint64_t) iv[1] * spf_num / spf_den;
+        /* Přesné hranice uzavřených snímků z indexu zachycení; co pokrýt nejde, hlásí frame_range. */
+        if (!audio_capture_frame_range(stream, (uint64_t) iv[1], (uint64_t) iv[3], &fr)) {
+            return _err_response(req_id, "Audio capture frame boundaries unavailable (a new capture started?)",
+                                 MCP_DISPATCH_EMU_ERROR, out_response);
         }
-        audio_capture_stream_copy_clear(&c);
+        from = fr.sample_from;
+        want = fr.samples;
+        /* `samples` mění jen délku od začátku pokrytého snímku; prázdný výřez zůstane prázdný */
+        if (iv[2] > 0 && fr.frame_to > fr.frame_from) want = (uint64_t) iv[2];
     }
-    want = (iv[2] > 0) ? (uint64_t) iv[2] : (uint64_t) iv[3] * spf_num / spf_den;
 
     unsigned ch = stereo ? 2u : 1u;
     size_t hdr = wav ? 44u : 0u;
     size_t out_max = (max_bytes > hdr) ? (max_bytes - hdr) / (2u * ch) : 0;
     uint64_t in_max = (uint64_t) out_max * AUDIO_CAPTURE_WAV_RATE / rate;
     bool truncated = false;
-    if (want > in_max) {
-        want = in_max;
-        truncated = true;
-    }
 
     JsonObject *resp = json_object_new();
     st_AUDIO_CAPTURE_STREAM_COPY c;
-    bool okc = audio_capture_stream_copy(stream, from, want, (size_t) (want * 4u), &c);
-    if (!okc) {
+    bool okc;
+    uint64_t win_to = from;
+    if (by_frame) {
+        /* Pevné okno snímků [from, win_to): průnik s drženým PCM a kopie pod jedním zámkem
+         * (živé čtení), teprve potom strop výstupu; přepsaný začátek se vynechá, vzorek
+         * za koncem okna (další snímek) se nikdy nepřidá. Konec nasycený na INT64_MAX
+         * (zapisuje se jako znaménkové číslo v `samples_requested`). */
+        win_to = _ac_sat_end(from, want);
+        okc = audio_capture_stream_copy_window(stream, from, win_to, (size_t) (in_max * 4u), &c);
+        truncated = okc && c.held_count > c.data_count;
+    } else {
+        /* Kurzor: od nejstaršího drženého vzorku dál, `want` vzorků (jako dosud). */
+        if (want > in_max) {
+            want = in_max;
+            truncated = true;
+        }
+        okc = audio_capture_stream_copy(stream, from, want, (size_t) (want * 4u), &c);
+    }
+    if (!okc || (by_frame && c.segment != fr.segment)) {
         audio_capture_stream_copy_clear(&c);
         json_object_unref(resp);
-        return _err_response(req_id, "Not enough memory for the PCM copy", MCP_DISPATCH_EMU_ERROR, out_response);
+        return _err_response(req_id, okc ? "Audio capture changed during the read (a new capture started?)"
+                                         : "Not enough memory for the PCM copy",
+                             MCP_DISPATCH_EMU_ERROR, out_response);
     }
-    if (from < c.first_seq) {
+    /* Mezera: požadované vzorky, které ring už přepsal; u výřezu podle snímku jen uvnitř okna. */
+    const uint64_t gap_to = by_frame ? ((c.first_seq < win_to) ? c.first_seq : win_to) : c.first_seq;
+    if (want > 0 && from < gap_to) {
         JsonObject *gap = json_object_new();
         json_object_set_int_member(gap, "from_sample", (gint64) from);
-        json_object_set_int_member(gap, "to_sample", (gint64) c.first_seq);
+        json_object_set_int_member(gap, "to_sample", (gint64) gap_to);
         json_object_set_object_member(resp, "gap", gap);
     } else {
         json_object_set_null_member(resp, "gap");
     }
+    JsonObject *frange = by_frame ? _ac_frame_range_json(&fr, (uint64_t) iv[1], (uint64_t) iv[3], from, win_to, &c) : NULL;
     uint64_t got = c.data_count;
-    uint64_t start = c.data_count ? c.data_seq : ((from > c.next_seq) ? c.next_seq : from);
+    uint64_t start = by_frame ? c.data_seq : (c.data_count ? c.data_seq : ((from > c.next_seq) ? c.next_seq : from));
     size_t nout = audio_resample_frames((size_t) got, AUDIO_CAPTURE_WAV_RATE, rate);
     uint8_t *buf = (uint8_t *) g_malloc(hdr + nout * 2u * ch + 2u);
     if (got) audio_resample_s16((const int16_t *) c.data, (size_t) got, AUDIO_CAPTURE_WAV_RATE, rate, stereo,
@@ -19103,6 +20040,8 @@ static en_MCP_DISPATCH_RESULT _handle_audio_capture_pcm(const st_JSONL_MESSAGE *
     json_array_add_int_element(av, (gint64) c.first_seq);
     json_array_add_int_element(av, (gint64) c.next_seq);
     json_object_set_array_member(resp, "available", av);
+    if (frange) json_object_set_object_member(resp, "frame_range", frange);
+    else json_object_set_null_member(resp, "frame_range");
     json_object_set_string_member(resp, "encoding", wav ? "wav_b64" : "pcm_b64");
     json_object_set_string_member(resp, "data_b64", b64);
     g_free(b64);
@@ -19910,6 +20849,7 @@ static en_MCP_DISPATCH_RESULT _state_observe_exec(int64_t req_id, JsonObject *ob
     json_object_set_int_member(tm, "frame_ticks", (gint64)p->frame_ticks);
     json_object_set_int_member(tm, "ticks", (gint64)p->ticks);
     json_object_set_int_member(tm, "total_cycles", (gint64)p->total_cycles);
+    json_object_set_int_member(tm, "step", (gint64)p->step);
     json_object_set_object_member(data, "time", tm);
     _cpu_panel_core_to_json(data, &p->panel);
     _cpu_panel_sections_to_json(data, &p->panel);
@@ -20948,12 +21888,17 @@ static JsonObject *_replay_status_to_json(const st_REPLAY_STATUS *st) {
     json_object_set_int_member(ck, "interval", (gint64)st->checkpoint_interval);
     json_object_set_int_member(ck, "capacity", (gint64)st->checkpoint_capacity);
     json_object_set_int_member(ck, "count", (gint64)st->checkpoints);
+    json_object_set_int_member(ck, "short", (gint64)st->checkpoint_short);
     if (st->checkpoints) {
         json_object_set_int_member(ck, "first_frame", (gint64)st->checkpoint_first);
         json_object_set_int_member(ck, "last_frame", (gint64)st->checkpoint_last);
     }
     json_object_set_int_member(ck, "bytes", (gint64)st->checkpoint_bytes);
+    json_object_set_int_member(ck, "budget_bytes", (gint64)st->checkpoint_budget);
     json_object_set_object_member(o, "checkpoints", ck);
+    JsonObject *hist = json_object_new();
+    _history_status_members(hist, &st->hist);
+    json_object_set_object_member(o, "history", hist);
     return o;
 }
 
@@ -21043,16 +21988,18 @@ static bool _replay_obj_bool(JsonObject *obj, const char *key, bool def, bool *o
 
 
 /**
- * @brief Volitelné parametry checkpointů `checkpoint_interval` a `checkpoint_count`.
+ * @brief Volitelné parametry checkpointů `checkpoint_interval`,
+ *        `checkpoint_count` a `checkpoint_budget_mb`.
  *
  * @param[out] cfg Chybějící parametr = -1 (z INI).
  * @param[out] err Text chyby při neplatné hodnotě.
  * @return true = v pořádku; false = hodnota mimo rozsah (interval 0..100000,
- *         počet 1..REPLAY_CKPT_MAX_COUNT).
+ *         počet 1..REPLAY_CKPT_MAX_COUNT, rozpočet 1..REPLAY_CKPT_MAX_BUDGET_MB).
  */
 static bool _replay_ckpt_params(JsonObject *obj, st_REPLAY_CKPT_CFG *cfg, const char **err) {
     cfg->interval = -1;
     cfg->count = -1;
+    cfg->budget_mb = -1;
     if (obj && json_object_has_member(obj, "checkpoint_interval")) {
         gint64 v = _obj_int_or(obj, "checkpoint_interval", -1);
         if (v < 0 || v > 100000) {
@@ -21069,6 +22016,14 @@ static bool _replay_ckpt_params(JsonObject *obj, st_REPLAY_CKPT_CFG *cfg, const 
         }
         cfg->count = (int)v;
     }
+    if (obj && json_object_has_member(obj, "checkpoint_budget_mb")) {
+        gint64 v = _obj_int_or(obj, "checkpoint_budget_mb", -1);
+        if (v < 1 || v > REPLAY_CKPT_MAX_BUDGET_MB) {
+            *err = "checkpoint_budget_mb must be in range 1..4096";
+            return false;
+        }
+        cfg->budget_mb = (int)v;
+    }
     return true;
 }
 
@@ -21079,7 +22034,8 @@ static bool _replay_ckpt_params(JsonObject *obj, st_REPLAY_CKPT_CFG *cfg, const 
  * Parametry: `path` (string, povinný, `.mzr`), `hash_interval` (int
  * 1..100000, default 50 snímků), `description` (string),
  * `checkpoint_interval` (0..100000 snímků, 0 = bez checkpointů, default
- * z INI = 250), `checkpoint_count` (1..1000, default z INI = 60). Za běhu
+ * z INI = 50), `checkpoint_count` (1..1000, default z INI = 60),
+ * `checkpoint_budget_mb` (1..4096, default z INI = 64). Za běhu
  * se emulace na nejbližší hranici snímku pozastaví, záznam začne a
  * emulace běží dál; v pauze zůstane v pauze. Response: stav (viz
  * replay_status).
@@ -21147,7 +22103,7 @@ static en_MCP_DISPATCH_RESULT _handle_replay_record_stop(const st_JSONL_MESSAGE 
  *
  * Parametry: `path` (string, povinný), `pause_after_load` (bool, default
  * false: po načtení startovního snapshotu se emulace rozběhne),
- * `checkpoint_interval` a `checkpoint_count` (jako u replay_record_start;
+ * `checkpoint_interval`, `checkpoint_count` a `checkpoint_budget_mb` (jako u replay_record_start;
  * checkpointy přehrávání urychlí seek zpět). Konec přehrávání = pauza
  * s důvodem `replay_end` nebo `replay_desync` (událost `paused`,
  * wait_stop). Response: stav (viz replay_status).
@@ -22863,5 +23819,641 @@ static en_MCP_DISPATCH_RESULT _handle_device_screenshot(const st_JSONL_MESSAGE *
     }
     g_free(png);
     return _ok_response(req_id, resp, out_response);
+}
+
+
+/* ========================================================================== */
+/*  Krokování zpět (step-back E1, timetravel.h)                               */
+/* ========================================================================== */
+
+/**
+ * @brief Výchozí doba čekání `step_back` na přistání (ms).
+ *
+ * Krok zpět dojíždí od checkpointu v MAX SPEED; delší čekání vrátí
+ * `done: false` a klient počká přes `wait_stop` na `run_seq`.
+ */
+#define MCP_STEP_BACK_DEFAULT_TIMEOUT_MS 5000
+
+/**
+ * @brief Přidá do odpovědi polohu a stav osy (DBGAPI_CMD_HISTORY_INFO).
+ *
+ * @param resp Objekt odpovědi; přidá `position` {`step`, `t`, `frame`,
+ *             `frame_ticks`}, `pc` a `history` {`source`, `available`,
+ *             `reason`, `begin_step`, `begin_t`, `frame`, `end_frame`,
+ *             `checkpoints`, `busy`}.
+ * @return false = dotaz na emu vlákno selhal (odpověď beze změny).
+ */
+static const char *const s_hist_setting_names[] = { "off", "debugger", "always" };
+
+/**
+ * @brief Členy stavu osy historie do objektu JSON (history_info, replay_status).
+ *
+ * `setting`, `mcp_enabled`, `active`, `past`, `at_end`, `begin_reason`,
+ * `end_step`, `end_t`, `end_frame`, `interval`, `bytes`, `budget_bytes`,
+ * `short`, `events`, `cuts`; při neaktivní ose `off_reason`.
+ *
+ * @param o  Cílový objekt. @param hs Stav osy.
+ */
+static void _history_status_members(JsonObject *o, const st_REPLAY_HIST_STATUS *hs) {
+    int set = (hs->setting >= 0 && hs->setting <= 2) ? hs->setting : 0;
+    json_object_set_string_member(o, "setting", s_hist_setting_names[set]);
+    json_object_set_boolean_member(o, "mcp_enabled", hs->mcp_enabled ? TRUE : FALSE);
+    json_object_set_boolean_member(o, "active", hs->active ? TRUE : FALSE);
+    json_object_set_boolean_member(o, "past", hs->past ? TRUE : FALSE);
+    json_object_set_boolean_member(o, "at_end", hs->at_end ? TRUE : FALSE);
+    if (hs->active) {
+        json_object_set_string_member(o, "begin_reason", hs->begin_reason);
+        json_object_set_int_member(o, "end_step", (gint64)hs->end_step);
+        json_object_set_int_member(o, "end_t", (gint64)hs->end_ticks);
+        json_object_set_int_member(o, "end_frame_history", (gint64)hs->end_frame);
+    } else {
+        json_object_set_string_member(o, "off_reason", hs->reason);
+    }
+    json_object_set_int_member(o, "interval", (gint64)hs->interval);
+    json_object_set_int_member(o, "bytes", (gint64)hs->bytes);
+    json_object_set_int_member(o, "budget_bytes", (gint64)hs->budget);
+    json_object_set_int_member(o, "short", (gint64)hs->checkpoint_short);
+    json_object_set_int_member(o, "events", (gint64)hs->events);
+    json_object_set_int_member(o, "cuts", (gint64)hs->cuts);
+    json_object_set_int_member(o, "crossings", (gint64)hs->crossings);
+    if (hs->active) {
+        /* řetěz os (E3b): osy od nejstarší, měkké hranice mezi nimi */
+        json_object_set_int_member(o, "axis_index", (gint64)hs->axis_index);
+        JsonArray *axes = json_array_new();
+        for (uint32_t i = 0; i < hs->axes && i < REPLAY_HIST_AXES_MAX; i++) {
+            JsonObject *ax = json_object_new();
+            json_object_set_int_member(ax, "begin_step", (gint64)hs->axis[i].begin_step);
+            json_object_set_int_member(ax, "end_step", (gint64)hs->axis[i].end_step);
+            json_object_set_string_member(ax, "begin_reason", hs->axis[i].begin_reason);
+            json_object_set_string_member(ax, "boundary_after", hs->axis[i].end_reason);
+            json_object_set_boolean_member(ax, "current", i == hs->axis_index ? TRUE : FALSE);
+            json_array_add_object_element(axes, ax);
+        }
+        json_object_set_array_member(o, "axes", axes);
+    }
+}
+
+
+static bool _history_info_to_json(JsonObject *resp) {
+    st_DBGAPI_HISTORY_INFO_PARAM hi;
+    memset(&hi, 0, sizeof(hi));
+    if (!_submit_dbgapi(DBGAPI_CMD_HISTORY_INFO, &hi, NULL)) return false;
+    JsonObject *pos = json_object_new();
+    json_object_set_int_member(pos, "step", (gint64)hi.step);
+    json_object_set_int_member(pos, "t", (gint64)hi.ticks);
+    json_object_set_int_member(pos, "frame", (gint64)hi.screens);
+    json_object_set_int_member(pos, "frame_ticks", (gint64)hi.frame_ticks);
+    json_object_set_object_member(resp, "position", pos);
+    json_object_set_int_member(resp, "pc", (gint64)hi.pc);
+    JsonObject *h = json_object_new();
+    json_object_set_string_member(h, "source", hi.source ? hi.source : "none");
+    json_object_set_boolean_member(h, "available", hi.available ? TRUE : FALSE);
+    json_object_set_string_member(h, "reason", hi.reason ? hi.reason : "");
+    json_object_set_int_member(h, "begin_step", (gint64)hi.begin_step);
+    json_object_set_int_member(h, "begin_t", (gint64)hi.begin_ticks);
+    json_object_set_int_member(h, "frame", (gint64)hi.frame);
+    json_object_set_int_member(h, "end_frame", (gint64)hi.end_frame);
+    json_object_set_int_member(h, "checkpoints", (gint64)hi.checkpoints);
+    json_object_set_boolean_member(h, "busy", hi.busy ? TRUE : FALSE);
+    _history_status_members(h, &hi.hist);
+    json_object_set_object_member(resp, "history", h);
+    return true;
+}
+
+
+/**
+ * @brief `history_info` handler - stav osy pro krok zpět.
+ *
+ * Bez parametrů. Odpověď: `position`, `pc`, `history` (viz
+ * _history_info_to_json()). Osou je zatím přehrávání záznamu `.mzr`
+ * (`source` "mzr_play"); bez něj `available` false a `reason` "no_history".
+ *
+ * @param req          Požadavek.
+ * @param out_response Výstupní JSONL řádek (volající `free()`).
+ * @return MCP_DISPATCH_OK nebo chybový kód.
+ */
+static en_MCP_DISPATCH_RESULT _handle_history_info(const st_JSONL_MESSAGE *req,
+                                                   char **out_response) {
+    int64_t req_id = jsonl_msg_get_req_id(req);
+    JsonObject *resp = json_object_new();
+    if (!_history_info_to_json(resp)) {
+        json_object_unref(resp);
+        return _err_response(req_id, "history_info failed", MCP_DISPATCH_EMU_ERROR, out_response);
+    }
+    return _ok_response(req_id, resp, out_response);
+}
+
+
+/**
+ * @brief `history_config` handler - režim historie z klienta MCP.
+ *
+ * Parametry (všechny volitelné): `enabled` (bool: osu zapnout i bez
+ * debuggeru / zrušit zapnutí z MCP), `budget_mb` (1..4096), `interval`
+ * (1..100000 snímků), `truncate_here` (bool: v minulosti převzít řízení,
+ * budoucnost osy se zahodí, dál živě; jen v pauze). Odpověď jako
+ * `history_info`. Chyba nic nezmění.
+ */
+static en_MCP_DISPATCH_RESULT _handle_history_config(const st_JSONL_MESSAGE *req,
+                                                     char **out_response) {
+    int64_t req_id = jsonl_msg_get_req_id(req);
+    JsonObject *obj = _replay_data_obj(req);
+    st_DBGAPI_HISTORY_CONFIG_PARAM p;
+    memset(&p, 0, sizeof(p));
+    p.enabled = -1;
+    bool en = false, trunc = false;
+    if (!_replay_obj_bool(obj, "enabled", false, &en) || !_replay_obj_bool(obj, "truncate_here", false, &trunc))
+        return _err_response(req_id, "enabled and truncate_here must be booleans", MCP_DISPATCH_INVALID_PARAMS,
+                             out_response);
+    if (obj && json_object_has_member(obj, "enabled")) p.enabled = en ? 1 : 0;
+    if (obj && json_object_has_member(obj, "budget_mb")) {
+        gint64 v = _obj_int_or(obj, "budget_mb", -1);
+        if (v < 1 || v > REPLAY_CKPT_MAX_BUDGET_MB)
+            return _err_response(req_id, "budget_mb must be in range 1..4096", MCP_DISPATCH_INVALID_PARAMS,
+                                 out_response);
+        p.budget_mb = (int)v;
+    }
+    if (obj && json_object_has_member(obj, "interval")) {
+        gint64 v = _obj_int_or(obj, "interval", -1);
+        if (v < 1 || v > 100000)
+            return _err_response(req_id, "interval must be in range 1..100000", MCP_DISPATCH_INVALID_PARAMS,
+                                 out_response);
+        p.interval = (int)v;
+    }
+    p.truncate_here = trunc;
+    if (!_submit_dbgapi(DBGAPI_CMD_HISTORY_CONFIG, &p, NULL)) {
+        return _err_response(req_id, p.error[0] ? p.error : "history_config failed", MCP_DISPATCH_EMU_ERROR,
+                             out_response);
+    }
+    JsonObject *resp = json_object_new();
+    if (!_history_info_to_json(resp)) {
+        json_object_unref(resp);
+        return _err_response(req_id, "history_info failed", MCP_DISPATCH_EMU_ERROR, out_response);
+    }
+    return _ok_response(req_id, resp, out_response);
+}
+
+
+/** @brief Nejvyšší mez hledání `max_frames` zpětných příkazů (snímků osy). */
+#define MCP_STEP_BACK_MAX_FRAMES 100000
+
+
+/** @brief Zásah nebo nalezený zápis (st_TIMETRAVEL_HIT) do JSON. */
+static JsonObject *_tt_hit_to_json(const st_TIMETRAVEL_HIT *h) {
+    JsonObject *o = json_object_new();
+    if (h->bp_id >= 0) {
+        json_object_set_int_member(o, "bp_id", h->bp_id);
+        json_object_set_string_member(o, "type", bpt_type_to_string((en_BPT_TYPE)h->bp_type));
+    }
+    json_object_set_int_member(o, "addr", h->addr);
+    json_object_set_int_member(o, "pc", h->pc);
+    json_object_set_int_member(o, "value_before", h->value_before);
+    json_object_set_int_member(o, "value_after", h->value_after);
+    if (h->step) json_object_set_int_member(o, "step", (gint64)h->step);
+    json_object_set_int_member(o, "t", (gint64)h->ticks);
+    json_object_set_int_member(o, "frame", (gint64)h->frame);
+    return o;
+}
+
+/**
+ * @brief Společná část zpětných příkazů (`step_back`, `run_back_to`, `reverse_continue`, `last_write`).
+ *
+ * Spustí operaci, počká na přistání a složí odpověď. @p extra je NULL, nebo
+ * vzor parametru s volbami dotazu last_write (addr_end, only_changes, seek,
+ * force_scan, before_step).
+ *
+ * @param req_id       Id požadavku.
+ * @param obj          Parametry (smí být NULL): `timeout_ms` (1 .. 20000, výchozí
+ *                     MCP_STEP_BACK_DEFAULT_TIMEOUT_MS), `max_frames` (1 ..
+ *                     MCP_STEP_BACK_MAX_FRAMES, výchozí TIMETRAVEL_DEFAULT_MAX_FRAMES).
+ * @param name         Jméno příkazu do chybových textů.
+ * @param mode         en_TIMETRAVEL_MODE.
+ * @param count        Počet kroků (INTO), jinak 1.
+ * @param addr         Adresa (TO_ADDR).
+ * @param out_response Výstupní JSONL řádek.
+ * @return MCP_DISPATCH_OK nebo chybový kód.
+ */
+static en_MCP_DISPATCH_RESULT _step_back_run_ex(int64_t req_id, JsonObject *obj, const char *name, int mode,
+                                                gint64 count, uint16_t addr,
+                                                const st_DBGAPI_STEP_BACK_PARAM *extra, char **out_response) {
+    char msg[200];
+    const gint64 def_frames = (mode == TIMETRAVEL_MODE_REVERSE || mode == TIMETRAVEL_MODE_LAST_WRITE)
+                              ? TIMETRAVEL_REVERSE_DEFAULT_MAX_FRAMES : TIMETRAVEL_DEFAULT_MAX_FRAMES;
+    gint64 timeout = obj ? _obj_int_or(obj, "timeout_ms", MCP_STEP_BACK_DEFAULT_TIMEOUT_MS)
+                         : MCP_STEP_BACK_DEFAULT_TIMEOUT_MS;
+    if (timeout < 1 || timeout > MCP_STEP_LOOP_TIME_LIMIT_MS) {
+        g_snprintf(msg, sizeof(msg), "%s: timeout_ms must be in range 1..20000", name);
+        return _err_response(req_id, msg, MCP_DISPATCH_INVALID_PARAMS, out_response);
+    }
+    gint64 max_frames = obj ? _obj_int_or(obj, "max_frames", def_frames) : def_frames;
+    if (max_frames < 1 || max_frames > MCP_STEP_BACK_MAX_FRAMES) {
+        g_snprintf(msg, sizeof(msg), "%s: max_frames must be in range 1..%d", name, MCP_STEP_BACK_MAX_FRAMES);
+        return _err_response(req_id, msg, MCP_DISPATCH_INVALID_PARAMS, out_response);
+    }
+#ifndef MZ800EMU_MCP_TEST_BUILD
+    if (!EMULATOR_TEST_PAUSED) {
+        g_snprintf(msg, sizeof(msg), "Emulator is running: %s needs a paused emulator (pause it first, e.g. "
+                   "emu_pause)", name);
+        return _err_response(req_id, msg, MCP_DISPATCH_EMU_ERROR, out_response);
+    }
+#endif
+    st_DBGAPI_STEP_BACK_PARAM p;
+    memset(&p, 0, sizeof(p));
+    if (extra) p = *extra;
+    p.count = (uint32_t)count;
+    p.mode = mode;
+    p.addr = addr;
+    p.max_frames = (uint32_t)max_frames;
+    st_DBGAPI_RUN_START_RESULT r;
+    memset(&r, 0, sizeof(r));
+    if (!_submit_dbgapi(DBGAPI_CMD_STEP_BACK, &p, &r)) {
+        g_snprintf(msg, sizeof(msg), "%s failed", name);
+        return _err_response(req_id, msg, MCP_DISPATCH_EMU_ERROR, out_response);
+    }
+    if (r.status == DBGAPI_RUN_TO_PAUSED_ONLY || p.start == TIMETRAVEL_START_NOT_PAUSED) {
+        g_snprintf(msg, sizeof(msg), "Emulator was running: %s needs a paused emulator; it has been paused "
+                   "now, call %s again", name, name);
+        return _err_response(req_id, msg, MCP_DISPATCH_EMU_ERROR, out_response);
+    }
+    if (p.start == TIMETRAVEL_START_BUSY) {
+        g_snprintf(msg, sizeof(msg), "%s: another step back is still running (busy)", name);
+        return _err_response(req_id, msg, MCP_DISPATCH_EMU_ERROR, out_response);
+    }
+    st_TIMETRAVEL_RESULT res = p.result;
+    bool done = true;
+    if (p.start == TIMETRAVEL_START_RUNNING) {
+        st_RUN_LOG_RECORD rec;
+        bool found = false;
+        en_RUN_LOG_WAIT w = run_log_wait(r.run_seq, (int)timeout, &rec, &found);
+        if (w == RUN_LOG_WAIT_TIMEOUT) {
+            done = false;
+        } else if (w != RUN_LOG_WAIT_DONE) {
+            g_snprintf(msg, sizeof(msg), "%s: the run did not stop", name);
+            return _err_response(req_id, msg, MCP_DISPATCH_EMU_ERROR, out_response);
+        } else {
+            st_TIMETRAVEL_RESULT last;
+            if (timetravel_last_result(&last) && last.op_seq == p.result.op_seq) res = last;
+        }
+    }
+    if (done && res.stop_reason && strcmp(res.stop_reason, "error") == 0) {
+        g_snprintf(msg, sizeof(msg), "%s: %s", name, res.error[0] ? res.error : "cannot load the state");
+        return _err_response(req_id, msg, MCP_DISPATCH_EMU_ERROR, out_response);
+    }
+
+    JsonObject *resp = json_object_new();
+    json_object_set_boolean_member(resp, "done", done ? TRUE : FALSE);
+    json_object_set_int_member(resp, "run_seq", (gint64)r.run_seq);
+    json_object_set_string_member(resp, "mode", res.mode ? res.mode : "into");
+    if (mode == TIMETRAVEL_MODE_INTO) json_object_set_int_member(resp, "requested", count);
+    if (done && (mode == TIMETRAVEL_MODE_REVERSE || mode == TIMETRAVEL_MODE_LAST_WRITE)) {
+        if (mode == TIMETRAVEL_MODE_REVERSE) json_object_set_boolean_member(resp, "reverse", TRUE);
+        json_object_set_boolean_member(resp, "found", res.hit.found ? TRUE : FALSE);
+        if (res.hit.found) json_object_set_object_member(resp, "hit", _tt_hit_to_json(&res.hit));
+        if (mode == TIMETRAVEL_MODE_LAST_WRITE) json_object_set_string_member(resp, "source",
+                                                                              res.source ? res.source : "");
+        json_object_set_boolean_member(resp, "complete", (res.flags & TIMETRAVEL_F_LIMIT) ? FALSE : TRUE);
+        JsonObject *sr = json_object_new();
+        if (res.searched_from_step) json_object_set_int_member(sr, "from_step", (gint64)res.searched_from_step);
+        if (res.searched_to_step) json_object_set_int_member(sr, "to_step", (gint64)res.searched_to_step);
+        json_object_set_int_member(sr, "from_t", (gint64)res.searched_from_ticks);
+        if (res.searched_to_ticks) json_object_set_int_member(sr, "to_t", (gint64)res.searched_to_ticks);
+        json_object_set_object_member(resp, "searched", sr);
+    }
+    if (done) {
+        json_object_set_string_member(resp, "stop_reason", res.stop_reason ? res.stop_reason : "step_back");
+        json_object_set_string_member(resp, "history_reason", res.history_reason ? res.history_reason : "");
+        json_object_set_boolean_member(resp, "moved", res.moved ? TRUE : FALSE);
+        json_object_set_int_member(resp, "steps_done",
+                                   (gint64)(res.from_step >= res.landed_step ? res.from_step - res.landed_step : 0));
+        JsonArray *flags = json_array_new();
+        if (res.int_ack) json_array_add_string_element(flags, "int_ack");
+        if (res.flags & TIMETRAVEL_F_OVER_CALL) json_array_add_string_element(flags, "over_call");
+        if (res.flags & TIMETRAVEL_F_SKIPPED_INT) json_array_add_string_element(flags, "skipped_interrupt");
+        if (res.flags & TIMETRAVEL_F_SERIES) json_array_add_string_element(flags, "series");
+        if (res.flags & TIMETRAVEL_F_PLAIN) json_array_add_string_element(flags, "plain_step");
+        if (res.flags & TIMETRAVEL_F_FALLBACK_STEP) json_array_add_string_element(flags, "fallback_step");
+        if (res.flags & TIMETRAVEL_F_STACK_OVERFLOW) json_array_add_string_element(flags, "stack_overflow");
+        if (res.flags & TIMETRAVEL_F_LIMIT) json_array_add_string_element(flags, "limit");
+        if (res.flags & TIMETRAVEL_F_CROSSED) json_array_add_string_element(flags, "crossed_boundary");
+        json_object_set_array_member(resp, "flags", flags);
+        JsonObject *cost = json_object_new();
+        json_object_set_int_member(cost, "replayed_steps", (gint64)res.replayed_steps);
+        json_object_set_double_member(cost, "elapsed_ms", (double)res.elapsed_us / 1000.0);
+        json_object_set_boolean_member(cost, "short_checkpoint", res.short_checkpoint ? TRUE : FALSE);
+        json_object_set_int_member(cost, "passes", (gint64)res.passes);
+        json_object_set_int_member(cost, "frames_scanned", (gint64)res.frames_scanned);
+        json_object_set_object_member(resp, "cost", cost);
+    }
+    (void)_history_info_to_json(resp);
+    return _ok_response(req_id, resp, out_response);
+}
+
+
+/** @brief Zpětný příkaz bez voleb dotazu last_write (_step_back_run_ex() s extra NULL). */
+static en_MCP_DISPATCH_RESULT _step_back_run(int64_t req_id, JsonObject *obj, const char *name, int mode,
+                                             gint64 count, uint16_t addr, char **out_response) {
+    return _step_back_run_ex(req_id, obj, name, mode, count, addr, NULL, out_response);
+}
+
+
+/**
+ * @brief `step_back` handler - krok zpět, zpětný Step Over a Step Out (timetravel.h).
+ *
+ * Parametry: `mode` ("into" výchozí, "over", "out"), `count` (int, 1 ..
+ * TIMETRAVEL_MAX_COUNT, výchozí 1, jen "into"), `max_frames` (mez hledání
+ * over a out ve snímcích osy, 1 .. MCP_STEP_BACK_MAX_FRAMES, výchozí 500),
+ * `timeout_ms` (čekání na přistání, 1 .. MCP_STEP_LOOP_TIME_LIMIT_MS,
+ * výchozí MCP_STEP_BACK_DEFAULT_TIMEOUT_MS). Emulace musí stát v pauze.
+ * "into" je přesná inverze `step_into`; "over" zrcadlo `step_over`
+ * (přistání na instrukci volání, DJNZ nebo blokové instrukce, za kterou
+ * stroj stojí); "out" přistání na instrukci volání aktuálního rámce
+ * (u obsluhy přerušení na přerušené instrukci).
+ *
+ * Odpověď: `stop_reason` ("step_back"; "history_begin"; "tt_timeout" a
+ * "tt_interrupted" = hledání nedoběhlo, stroj je ve výchozím bodě;
+ * "interrupted"; "diverged"), `history_reason`, `mode`, `moved`,
+ * `steps_done`, `requested` (into), `flags` ("int_ack", "over_call",
+ * "skipped_interrupt", "series", "plain_step", "fallback_step",
+ * "stack_overflow"), `cost` {`replayed_steps`, `elapsed_ms`,
+ * `short_checkpoint`, `passes`, `frames_scanned`}, `done`, `run_seq`,
+ * `position`, `pc`, `history`. Při `done: false` klient počká
+ * `wait_stop(run_seq)`.
+ *
+ * @param req          Požadavek.
+ * @param out_response Výstupní JSONL řádek (volající `free()`).
+ * @return MCP_DISPATCH_OK nebo chybový kód.
+ */
+static en_MCP_DISPATCH_RESULT _handle_step_back(const st_JSONL_MESSAGE *req,
+                                                char **out_response) {
+    int64_t req_id = jsonl_msg_get_req_id(req);
+    JsonNode *data_node = (JsonNode *)jsonl_msg_get_data_node(req);
+    JsonObject *obj = (data_node && json_node_get_node_type(data_node) == JSON_NODE_OBJECT)
+                      ? json_node_get_object(data_node) : NULL;
+    int mode = TIMETRAVEL_MODE_INTO;
+    if (obj && json_object_has_member(obj, "mode")) {
+        const char *m = _obj_is_string(obj, "mode") ? json_object_get_string_member(obj, "mode") : NULL;
+        if (m && strcmp(m, "into") == 0) mode = TIMETRAVEL_MODE_INTO;
+        else if (m && strcmp(m, "over") == 0) mode = TIMETRAVEL_MODE_OVER;
+        else if (m && strcmp(m, "out") == 0) mode = TIMETRAVEL_MODE_OUT;
+        else return _err_response(req_id, "step_back: mode must be into, over or out",
+                                  MCP_DISPATCH_INVALID_PARAMS, out_response);
+    }
+    gint64 count = obj ? _obj_int_or(obj, "count", 1) : 1;
+    if (count < 1 || count > (gint64)TIMETRAVEL_MAX_COUNT) {
+        return _err_response(req_id, "step_back: count must be in range 1..1000000",
+                             MCP_DISPATCH_INVALID_PARAMS, out_response);
+    }
+    if (mode != TIMETRAVEL_MODE_INTO && count != 1) {
+        return _err_response(req_id, "step_back: count works only with mode into",
+                             MCP_DISPATCH_INVALID_PARAMS, out_response);
+    }
+    return _step_back_run(req_id, obj, "step_back", mode, count, 0, out_response);
+}
+
+
+/**
+ * @brief `run_back_to` handler - zpětný Run to Cursor: poslední průchod adresou před aktuálním bodem.
+ *
+ * Parametry: `addr` (povinný, 0 .. 0xFFFF), `max_frames`, `timeout_ms` jako
+ * `step_back`. Přistane na poslední hranici s PC == `addr` v historii; když
+ * ji do meze nenajde, stroj zůstane ve výchozím bodě (`tt_timeout`, na
+ * začátku osy `history_begin`). Odpověď jako `step_back`.
+ *
+ * @param req          Požadavek.
+ * @param out_response Výstupní JSONL řádek.
+ * @return MCP_DISPATCH_OK nebo chybový kód.
+ */
+static en_MCP_DISPATCH_RESULT _handle_run_back_to(const st_JSONL_MESSAGE *req,
+                                                  char **out_response) {
+    int64_t req_id = jsonl_msg_get_req_id(req);
+    JsonNode *data_node = (JsonNode *)jsonl_msg_get_data_node(req);
+    JsonObject *obj = (data_node && json_node_get_node_type(data_node) == JSON_NODE_OBJECT)
+                      ? json_node_get_object(data_node) : NULL;
+    gint64 addr = (obj && json_object_has_member(obj, "addr")) ? _obj_int_or(obj, "addr", -1) : -1;
+    if (addr < 0 || addr > 0xFFFF) {
+        return _err_response(req_id, "run_back_to: addr (0..0xFFFF) is required", MCP_DISPATCH_INVALID_PARAMS,
+                             out_response);
+    }
+    return _step_back_run(req_id, obj, "run_back_to", TIMETRAVEL_MODE_TO_ADDR, 1, (uint16_t)addr, out_response);
+}
+
+
+/**
+ * @brief `reverse_continue` handler - běh zpět k poslednímu zásahu breakpointu (timetravel.h, E5).
+ *
+ * Parametry: `max_frames` (mez hledání ve snímcích osy, 1 ..
+ * MCP_STEP_BACK_MAX_FRAMES, výchozí 3000), `timeout_ms` jako `step_back`.
+ * Breakpointy se v průchodu vyhodnocují tiše: bez akcí, bez změny `hits`,
+ * `skip_count`, `hit_count`, hran a proměnných; `skip_count` a `hit_count`
+ * se neuplatňují; HW_EVENT a IRQ_SIG se ignorují. Zásah ve výchozím bodě
+ * se nepočítá. Přistání stojí před instrukcí, při níž breakpoint zasáhl.
+ *
+ * Odpověď jako `step_back` a navíc `reverse` (true), `found`, `hit`
+ * {`bp_id`, `type`, `addr`, `pc`, `value_before`, `value_after`, `step`,
+ * `t`, `frame`}, `complete` (false = konec na mezi), `searched`
+ * {`from_step`, `to_step`, `from_t`, `to_t`}; `stop_reason` "breakpoint",
+ * bez zásahu "tt_timeout" (stroj ve výchozím bodě) nebo "history_begin"
+ * (stroj na začátku osy).
+ *
+ * @param req          Požadavek.
+ * @param out_response Výstupní JSONL řádek.
+ * @return MCP_DISPATCH_OK nebo chybový kód.
+ */
+static en_MCP_DISPATCH_RESULT _handle_reverse_continue(const st_JSONL_MESSAGE *req,
+                                                       char **out_response) {
+    int64_t req_id = jsonl_msg_get_req_id(req);
+    JsonNode *data_node = (JsonNode *)jsonl_msg_get_data_node(req);
+    JsonObject *obj = (data_node && json_node_get_node_type(data_node) == JSON_NODE_OBJECT)
+                      ? json_node_get_object(data_node) : NULL;
+    return _step_back_run(req_id, obj, "reverse_continue", TIMETRAVEL_MODE_REVERSE, 1, 0, out_response);
+}
+
+
+/**
+ * @brief `last_write` handler - kdo a kdy naposledy zapsal na adresu (timetravel.h, E5).
+ *
+ * Parametry: `addr` (povinný), `len` (1 .. 65536, výchozí 1; rozsah
+ * nepřeteče přes 0xFFFF), `only_changes` (bool, zápis téže hodnoty se
+ * nepočítá), `before_step` (jen zápisy před tímto krokem, výchozí
+ * aktuální), `seek` (bool: po nálezu přistát před zapisující instrukcí),
+ * `source` ("auto" výchozí, "scan" = vždy průchod historií), `max_frames`
+ * (výchozí 3000), `timeout_ms`. Bez `seek` stav stroje nezmění: odpověď
+ * z ramlogu (běží a drží rozsah), jinak průchod historií s návratem do
+ * výchozího bodu (jeden běh).
+ *
+ * Odpověď: `found`, `hit` {`addr`, `pc` (zapisující instrukce),
+ * `value_before`, `value_after`, `step` (jen průchodem), `t`, `frame`},
+ * `source` ("ramlog", "scan"), `complete`, `searched`, `stop_reason`
+ * "last_write", dál jako `step_back`.
+ *
+ * @param req          Požadavek.
+ * @param out_response Výstupní JSONL řádek.
+ * @return MCP_DISPATCH_OK nebo chybový kód.
+ */
+static en_MCP_DISPATCH_RESULT _handle_last_write(const st_JSONL_MESSAGE *req,
+                                                 char **out_response) {
+    int64_t req_id = jsonl_msg_get_req_id(req);
+    JsonNode *data_node = (JsonNode *)jsonl_msg_get_data_node(req);
+    JsonObject *obj = (data_node && json_node_get_node_type(data_node) == JSON_NODE_OBJECT)
+                      ? json_node_get_object(data_node) : NULL;
+    gint64 addr = (obj && json_object_has_member(obj, "addr")) ? _obj_int_or(obj, "addr", -1) : -1;
+    if (addr < 0 || addr > 0xFFFF) {
+        return _err_response(req_id, "last_write: addr (0..0xFFFF) is required", MCP_DISPATCH_INVALID_PARAMS,
+                             out_response);
+    }
+    gint64 len = obj ? _obj_int_or(obj, "len", 1) : 1;
+    if (len < 1 || addr + len - 1 > 0xFFFF) {
+        return _err_response(req_id, "last_write: len must be >= 1 and addr + len - 1 <= 0xFFFF",
+                             MCP_DISPATCH_INVALID_PARAMS, out_response);
+    }
+    gint64 before = obj ? _obj_int_or(obj, "before_step", 0) : 0;
+    if (before < 0) {
+        return _err_response(req_id, "last_write: before_step must be >= 0", MCP_DISPATCH_INVALID_PARAMS,
+                             out_response);
+    }
+    const char *src = (obj && _obj_is_string(obj, "source")) ? json_object_get_string_member(obj, "source")
+                                                             : "auto";
+    if (obj && json_object_has_member(obj, "source") && !_obj_is_string(obj, "source")) src = NULL;
+    if (!src || (strcmp(src, "auto") != 0 && strcmp(src, "scan") != 0)) {
+        return _err_response(req_id, "last_write: source must be auto or scan", MCP_DISPATCH_INVALID_PARAMS,
+                             out_response);
+    }
+    st_DBGAPI_STEP_BACK_PARAM extra;
+    memset(&extra, 0, sizeof(extra));
+    extra.addr_end = (uint16_t)(addr + len - 1);
+    extra.only_changes = obj && json_object_has_member(obj, "only_changes")
+                         && json_object_get_boolean_member(obj, "only_changes");
+    extra.seek = obj && json_object_has_member(obj, "seek") && json_object_get_boolean_member(obj, "seek");
+    extra.force_scan = (strcmp(src, "scan") == 0);
+    extra.before_step = (uint64_t)before;
+    return _step_back_run_ex(req_id, obj, "last_write", TIMETRAVEL_MODE_LAST_WRITE, 1, (uint16_t)addr, &extra,
+                             out_response);
+}
+
+
+/** @brief Záložka do JSON. */
+static JsonObject *_tt_bookmark_to_json(const st_TIMETRAVEL_BOOKMARK *b) {
+    JsonObject *o = json_object_new();
+    json_object_set_string_member(o, "name", b->name);
+    json_object_set_int_member(o, "step", (gint64)b->step);
+    json_object_set_int_member(o, "t", (gint64)b->ticks);
+    json_object_set_boolean_member(o, "valid", b->valid ? TRUE : FALSE);
+    return o;
+}
+
+
+/**
+ * @brief `history_bookmark` handler - záložky poloh na ose historie (timetravel.h, E6).
+ *
+ * Parametry: `action` ("set", "list", "delete", "goto"; výchozí "list"),
+ * `name` (1 .. 31 znaků; povinné kromě "list"), u "goto" i `timeout_ms`.
+ * "set" pojmenuje aktuální polohu (stejné jméno přepíše starou záložku),
+ * "goto" přistane na kroku záložky (i dopředu v minulosti a přes měkké
+ * hranice os; odpověď jako `step_back`, `mode` "goto"). Záložka drží jen
+ * krok a osu: řez, který osu zahodí, ji zneplatní (`valid` false).
+ *
+ * Odpověď ("set", "list", "delete"): `bookmarks` [{`name`, `step`, `t`,
+ * `valid`}], `back_depth` (platné polohy pro `history_back`).
+ *
+ * @param req          Požadavek.
+ * @param out_response Výstupní JSONL řádek.
+ * @return MCP_DISPATCH_OK nebo chybový kód.
+ */
+static en_MCP_DISPATCH_RESULT _handle_history_bookmark(const st_JSONL_MESSAGE *req,
+                                                       char **out_response) {
+    int64_t req_id = jsonl_msg_get_req_id(req);
+    JsonNode *data_node = (JsonNode *)jsonl_msg_get_data_node(req);
+    JsonObject *obj = (data_node && json_node_get_node_type(data_node) == JSON_NODE_OBJECT)
+                      ? json_node_get_object(data_node) : NULL;
+    const char *action = (obj && _obj_is_string(obj, "action")) ? json_object_get_string_member(obj, "action")
+                                                               : "list";
+    if (obj && json_object_has_member(obj, "action") && !_obj_is_string(obj, "action")) action = "";
+    const char *name = (obj && _obj_is_string(obj, "name")) ? json_object_get_string_member(obj, "name") : NULL;
+    st_DBGAPI_HISTORY_BOOKMARK_PARAM *p = g_new0(st_DBGAPI_HISTORY_BOOKMARK_PARAM, 1);
+    if (strcmp(action, "set") == 0) p->op = DBGAPI_HISTORY_BOOKMARK_SET;
+    else if (strcmp(action, "delete") == 0) p->op = DBGAPI_HISTORY_BOOKMARK_DELETE;
+    else if (strcmp(action, "goto") == 0) p->op = DBGAPI_HISTORY_BOOKMARK_GET;
+    else if (strcmp(action, "list") == 0) p->op = DBGAPI_HISTORY_BOOKMARK_LIST;
+    else {
+        g_free(p);
+        return _err_response(req_id, "history_bookmark: action must be set, list, delete or goto",
+                             MCP_DISPATCH_INVALID_PARAMS, out_response);
+    }
+    if (p->op != DBGAPI_HISTORY_BOOKMARK_LIST) {
+        if (!name || !name[0] || strlen(name) >= TIMETRAVEL_BOOKMARK_NAME) {
+            g_free(p);
+            return _err_response(req_id, "history_bookmark: name (1..31 characters) is required",
+                                 MCP_DISPATCH_INVALID_PARAMS, out_response);
+        }
+        g_strlcpy(p->name, name, sizeof(p->name));
+    }
+    if (!_submit_dbgapi(DBGAPI_CMD_HISTORY_BOOKMARK, p, NULL)) {
+        g_free(p);
+        return _err_response(req_id, "history_bookmark failed", MCP_DISPATCH_EMU_ERROR, out_response);
+    }
+    const char *err = NULL;
+    switch (p->status) {
+        case TIMETRAVEL_BM_NOT_FOUND: err = "history_bookmark: no bookmark of that name"; break;
+        case TIMETRAVEL_BM_FULL: err = "history_bookmark: too many bookmarks (32), delete one first"; break;
+        case TIMETRAVEL_BM_NO_HISTORY: err = "history_bookmark: the step-back history does not run"; break;
+        case TIMETRAVEL_BM_BAD_NAME: err = "history_bookmark: name (1..31 characters) is required"; break;
+        default: break;
+    }
+    if (err) {
+        g_free(p);
+        return _err_response(req_id, err, MCP_DISPATCH_EMU_ERROR, out_response);
+    }
+    if (p->op == DBGAPI_HISTORY_BOOKMARK_GET) {
+        const st_TIMETRAVEL_BOOKMARK b = p->items[0];
+        g_free(p);
+        if (!b.valid) {
+            return _err_response(req_id, "history_bookmark: the bookmark is no longer in the history (cut)",
+                                 MCP_DISPATCH_EMU_ERROR, out_response);
+        }
+        st_DBGAPI_STEP_BACK_PARAM extra;
+        memset(&extra, 0, sizeof(extra));
+        extra.step = b.step;
+        return _step_back_run_ex(req_id, obj, "history_bookmark", TIMETRAVEL_MODE_GOTO, 1, 0, &extra, out_response);
+    }
+    /* po set a delete výpis */
+    if (p->op != DBGAPI_HISTORY_BOOKMARK_LIST) {
+        memset(p, 0, sizeof(*p));
+        p->op = DBGAPI_HISTORY_BOOKMARK_LIST;
+        if (!_submit_dbgapi(DBGAPI_CMD_HISTORY_BOOKMARK, p, NULL)) {
+            g_free(p);
+            return _err_response(req_id, "history_bookmark failed", MCP_DISPATCH_EMU_ERROR, out_response);
+        }
+    }
+    JsonObject *resp = json_object_new();
+    JsonArray *arr = json_array_new();
+    for (unsigned i = 0; i < p->count && i < TIMETRAVEL_BOOKMARK_MAX; i++) {
+        json_array_add_object_element(arr, _tt_bookmark_to_json(&p->items[i]));
+    }
+    json_object_set_array_member(resp, "bookmarks", arr);
+    json_object_set_int_member(resp, "back_depth", (gint64)p->back_depth);
+    g_free(p);
+    return _ok_response(req_id, resp, out_response);
+}
+
+
+/**
+ * @brief `history_back` handler - návrat na polohu před poslední operací, která pohnula stroj (E6).
+ *
+ * Zásobník (nejvýš 32 poloh) plní každý krok zpět, zpětný příkaz, běh
+ * zpět, `last_write` se `seek` a skok na záložku, který stroj pohnul;
+ * `history_back` sám ne. Poloha, kterou řez nebo zásah v minulosti zahodil,
+ * se přeskočí. Parametry: `timeout_ms`. Odpověď jako `step_back` (`mode`
+ * "back"), prázdný zásobník: `stop_reason` "no_previous", `moved` false.
+ *
+ * @param req          Požadavek.
+ * @param out_response Výstupní JSONL řádek.
+ * @return MCP_DISPATCH_OK nebo chybový kód.
+ */
+static en_MCP_DISPATCH_RESULT _handle_history_back(const st_JSONL_MESSAGE *req,
+                                                   char **out_response) {
+    int64_t req_id = jsonl_msg_get_req_id(req);
+    JsonNode *data_node = (JsonNode *)jsonl_msg_get_data_node(req);
+    JsonObject *obj = (data_node && json_node_get_node_type(data_node) == JSON_NODE_OBJECT)
+                      ? json_node_get_object(data_node) : NULL;
+    return _step_back_run(req_id, obj, "history_back", TIMETRAVEL_MODE_BACK, 1, 0, out_response);
 }
 #endif /* MZ800EMU_CFG_MCP_SERVER_ENABLED */

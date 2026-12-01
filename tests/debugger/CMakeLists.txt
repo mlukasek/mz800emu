@@ -134,6 +134,13 @@ mz_add_test(replay_dbg_classify
     LABELS   "emu;debugger;replay"
 )
 
+# Hledače zpětných příkazů (tt_probe.h) nad syntetickým proudem hranic.
+mz_add_test(tt_probe
+    TYPE     EMU
+    SOURCES  test_tt_probe.c
+    LABELS   "emu;debugger;timetravel"
+)
+
 mz_add_test(dbgapi_submit_timeout
     TYPE     EMU
     SOURCES  test_dbgapi_submit_timeout.c
@@ -454,6 +461,16 @@ mz_add_test(profiler_pc
     TYPE     EMU
     SOURCES  test_profiler_pc.c
     LABELS   "emu;debugger"
+)
+
+# Focus hlavního disassembleru na začátku snímku (dbg_focus_sync.h): skok
+# z jiného okna do okna, které se v okamžiku skoku nekreslilo, nesmí
+# přepsat srovnání focusu se stavem CPU. Bez ImGui a bez emulátoru.
+mz_add_test(dbg_focus_sync
+    TYPE     STANDALONE
+    SOURCES  test_dbg_focus_sync.c
+             ${CMAKE_SOURCE_DIR}/src/ui-imgui/debugger/dbg_focus_sync.cpp
+    LABELS   "standalone;debugger"
 )
 
 # Pokrytí kódu, dekodér kroku Z80 (coverage_decode.h): délky a výsledky

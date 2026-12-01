@@ -37,7 +37,7 @@ MZ-700 NTSC and MZ-1500 (`emu_videorec_status` -> `supported: true`,
 | `emu_videorec_pause(paused=None)` | Record-pause (emulation runs, frames are not written): `true` / `false` / omitted = toggle. Creates a cut (new segment) in the video. |
 | `emu_videorec_marker(label="")` | Chapter marker at the next recorded frame; becomes a YouTube chapter on export. |
 | `emu_videorec_status()` | `state` (`idle` / `recording` / `paused`), `start_pending`, `frames`, `fps`, `duration_s`, `segment`, `bytes`, `parts`, `retake_mode`, `path`, `sidecar`, `last_error`, `last_event`, `timebase`, `timebase_effective`, `rt_activity`. |
-| `emu_videorec_timebase(timebase)` | `"emulated"` (default, one emulated frame = one video frame) or `"realtime"` (what was on screen, 50 or 60 frames per wall-clock second). Applies now and to the next start; every switch starts a new segment. Changes the persistent user setting (saved to the INI on exit, like the GUI switch) - switch back to `emulated` when done on a shared instance. |
+| `emu_videorec_timebase(timebase)` | `"emulated"` (default, one emulated frame = one video frame) or `"realtime"` (what was on screen, sampled at the pace of the emulation at 100 %: about 50.04 or 59.92 frames per wall-clock second; at normal speed the emulated frames follow one another without repeats or gaps, except: the start of a recording and a switch from emulated time (2 to 3 repeats, then possibly 1 frame left out), the last frames without sound at stop are left out (0 to 2, up to 4 on the MZ-800 with CKSW set), the MZ-800 with CKSW set (about every 70th frame left out, one at a time) and a host that cannot keep up (repeats, spread one at a time; this case verified only in simulation)). Applies now and to the next start; every switch starts a new segment. Changes the persistent user setting (saved to the INI on exit, like the GUI switch) - switch back to `emulated` when done on a shared instance. |
 
 Every successful `emu_videorec_*` reply also contains the full status.
 `last_event.kind` is one of `started`, `saved`, `failed`, `retake`,
@@ -142,8 +142,17 @@ Input is the **sidecar** (`sidecar` from the stop reply). Output:
 The script reads the platform, frame size, picture area (canvas) and fps
 from the sidecar (version 4); the MP4 keeps the fps of the recording
 (60 from MZ-700 NTSC and MZ-1500).
+The AVI always has the nominal 50 or 60 fps. `--clock crystal` makes the
+MP4 play at the frame rate, tempo and pitch of the real computer: frame
+rate crystal / ticks per frame (PAL 17734475/354432 = 50.036326 fps, NTSC
+3579545/59736 = 59.922743 fps), every AVI frame exactly once, sound played
+faster or slower by crystal / nominal clock (PAL +0.073 %, NTSC -0.129 %)
+and resampled back, picture and sound in sync. The clock comes from the
+sidecar fields `gdg_clk_hz`, `ticks_per_frame`, `real_clk_hz`,
+`frames_per_sec_real_num` / `_den` (older sidecars: from the platform).
+Default `--clock nominal` = output as before.
 Useful options: `--target 1080p|1440p|2160p`, `--crop full|reduced|canvas`,
-`--transition cut|fade|crossfade|card`, `--dry-run`. Run it with `--help`
+`--transition cut|fade|crossfade|card`, `--clock nominal|crystal`, `--dry-run`. Run it with `--help`
 for the full list.
 
 ## Errors (all English, `{"error": "..."}`)

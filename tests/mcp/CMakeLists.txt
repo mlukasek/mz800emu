@@ -278,6 +278,39 @@ if(Python3_FOUND)
     message(STATUS "  tests/mcp: registered mcp_wrapper_event_poll_timeout "
                    "(Python ${Python3_VERSION})")
 
+    # Neznámý argument nástroje je chyba (FastMCP 1.x ho jinak tiše
+    # zahodí, např. max_frames místo deadline_frames). Bez emulátoru.
+    add_test(
+        NAME    mcp_wrapper_unknown_args
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_wrapper_unknown_args.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_wrapper_unknown_args PROPERTIES
+        LABELS  "mcp;wrapper"
+        TIMEOUT 60
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_wrapper_unknown_args "
+                   "(Python ${Python3_VERSION})")
+
+    # Čísla v soustavách: celočíselné argumenty přijmou i řetězec (hex,
+    # dvojkově, osmičkově, i ve values u bp), výsledky nesou <klíč>_hex.
+    # Falešný emulátor přes pipe, bez skutečného emulátoru.
+    add_test(
+        NAME    mcp_wrapper_numbase
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_wrapper_numbase.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_wrapper_numbase PROPERTIES
+        LABELS  "mcp;wrapper"
+        TIMEOUT 60
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_wrapper_numbase "
+                   "(Python ${Python3_VERSION})")
+
     # -----------------------------------------------------------
     # Test 5c: oznámení restartu přes skutečný MCP protokol (stdio)
     # -----------------------------------------------------------
@@ -319,6 +352,30 @@ if(Python3_FOUND)
         TIMEOUT 120
     )
     message(STATUS "  tests/mcp: registered mcp_videorec_e2e "
+                   "(Python ${Python3_VERSION})")
+
+    # Export video záznamu s --clock crystal (docs/tools/videorec_export.py):
+    # záznam v emulačním čase s čítačem snímků, obrazovou značkou a tónem
+    # CTC0 (MZ-800 povinně, MZ-1500, MZ-700 PAL a NTSC, pokud binárky
+    # existují, a MZ-800 s bitem CKSW); sidecar má pole taktu, MP4 má
+    # snímkovou frekvenci zlomkem krystalu, stejné snímky jako AVI, výšku
+    # tónu podle krystalu do +-0,1 centu a náběh tónu proti značce do
+    # 1 snímku; export bez volby zůstává 50/60 snímků a jmenovitá výška.
+    # Pipe, bez portu a reálného času, proto bez RUN_SERIAL. Bez ffmpeg
+    # nebo mz800emu 77 (SKIP).
+    add_test(
+        NAME    mcp_videorec_export_crystal
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_videorec_export_crystal.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_videorec_export_crystal PROPERTIES
+        LABELS      "e2e;mcp;pipe;videorec"
+        TIMEOUT     300
+        SKIP_RETURN_CODE 77
+        ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1"
+    )
+    message(STATUS "  tests/mcp: registered mcp_videorec_export_crystal "
                    "(Python ${Python3_VERSION})")
 
     # -----------------------------------------------------------
@@ -505,6 +562,23 @@ if(Python3_FOUND)
     message(STATUS "  tests/mcp: registered mcp_cmt_snapshot "
                    "(Python ${Python3_VERSION})")
 
+    # Snapshot s rozjetou páskou ze starší verze (kazeta podle jmenovitého
+    # taktu, bez <ticks_hz>; data tests/data/cmt-legacy/): ROM dočte tělo
+    # na stejném místě signálu pro MZT UniCMT, MZF s vlastními pulzy, TMZ
+    # z TapeMZ 1.2.0 a pevné MZF, ve STOP, pauze i PLAY; totéž pro snapshot
+    # nového formátu; starý snapshot TMZ uloženého přes cmt_save s páskou
+    # pořád vloženou i po novém otevření.
+    add_test(
+        NAME    mcp_cmt_snapshot_legacy
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_cmt_snapshot_legacy.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_cmt_snapshot_legacy PROPERTIES
+        LABELS  "e2e;mcp;pipe;cmt"
+        TIMEOUT 300
+    )
+
     # CLI volby virtuální kazety --cmt, --cmt-play, --cmt-play-pause,
     # --cmt-boot (všechny 4 binárky): vložení pásky, vypnutí CMT hacku jen
     # pro běh (INI zůstane), PLAY / PLAY + PAUSE vůči hraně PC3 z inicializace
@@ -525,6 +599,222 @@ if(Python3_FOUND)
     message(STATUS "  tests/mcp: registered mcp_cli_cmt "
                    "(Python ${Python3_VERSION})")
 
+    # Páska z více souborů z příkazové řádky (krok S28, jen mz800emu):
+    # --cmt víckrát v pořadí zadání, adresář (přípony, čísla jako čísla,
+    # diakritika), --cmt-recursive, --cmt-order a INI [CMT] dir_order,
+    # vadný soubor uprostřed (emulátor běží, hlášení), chyby s ukončením
+    # v --headless i --mcp-pipe. Bez binárky 77 (SKIP).
+    add_test(
+        NAME    mcp_cli_cmt_multi
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_cmt_multi.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_cli_cmt_multi PROPERTIES
+        LABELS  "e2e;mcp;pipe;tcp;cmt"
+        TIMEOUT 300
+        SKIP_RETURN_CODE 77
+    )
+
+    # Média s diakritikou v cestě (S29): --cmt, import a nahrávání kazety,
+    # disketa, Quick Disk a snapshot v adresáři pásky-ř (MCP pipe, mz800emu).
+    # Bez binárky 77 (SKIP).
+    add_test(
+        NAME    mcp_utf8_media_paths
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_utf8_media_paths.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_utf8_media_paths PROPERTIES
+        LABELS  "e2e;mcp;pipe;cmt;fdc;qd;snapshot"
+        TIMEOUT 180
+        SKIP_RETURN_CODE 77
+    )
+
+    # INI v adresáři s diakritikou (S30): hodnota z INI se použije a při
+    # ukončení uloží, cdl_export do adresáře s diakritikou; v prostředí bez
+    # LANG / LC_ALL i s LC_ALL=C (MCP pipe, mz800emu). Bez binárky 77 (SKIP).
+    add_test(
+        NAME    mcp_utf8_ini_path
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_utf8_ini_path.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_utf8_ini_path PROPERTIES
+        LABELS  "e2e;mcp;pipe;cfg"
+        TIMEOUT 180
+        SKIP_RETURN_CODE 77
+    )
+
+    # Volby --cfg-dir, --config, --run-mzf, --replay (a s MZ_GUI_TESTS=1
+    # --imgui-ini) s cestou se znaky mimo kódovou stránku ANSI (S33): soubor
+    # se použije; bez LANG i s LANG=cs_CZ.UTF-8 (MCP pipe a headless,
+    # mz800emu). Bez binárky 77 (SKIP).
+    add_test(
+        NAME    mcp_utf8_cli_args
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_utf8_cli_args.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_utf8_cli_args PROPERTIES
+        LABELS  "e2e;mcp;pipe;cfg;replay"
+        TIMEOUT 300
+        SKIP_RETURN_CODE 77
+    )
+
+    # media_state hlásí cestu obrazu vloženého přes media_insert, ne cestu
+    # z INI (S33; dřív u IDE8): ide8, fdc0_fd0, qd, cmt (MCP pipe, mz800emu).
+    # Bez binárky 77 (SKIP).
+    add_test(
+        NAME    mcp_media_state_paths
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_media_state_paths.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_media_state_paths PROPERTIES
+        LABELS  "e2e;mcp;pipe;ide8;fdc;qd;cmt"
+        TIMEOUT 180
+        SKIP_RETURN_CODE 77
+    )
+
+    # media_insert zapíše cestu obrazu do INI jako GUI (S34; dřív ne u IDE8):
+    # INI po ukončení a obraz po dalším startu (fdc0_fd0, ide8, qd), neúspěšné
+    # vložení IDE8 cestu nemění (MCP pipe bez --no-save-ini, mz800emu).
+    # Bez binárky 77 (SKIP).
+    add_test(
+        NAME    mcp_media_insert_ini
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_media_insert_ini.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_media_insert_ini PROPERTIES
+        LABELS  "e2e;mcp;pipe;ide8;fdc;qd;cfg"
+        TIMEOUT 180
+        SKIP_RETURN_CODE 77
+    )
+
+    # media_insert s bytes_b64 INI nemění (S35; dřív cesta dočasného souboru
+    # mcp-media-* v INI): po vložení s cestou a pak s bytes_b64 má INI dál
+    # cestu a další start ji otevře (fdc0_fd0, qd, ide8), neúspěšné vložení
+    # diskety INI nevyčistí, páska jako hlídač. Dočasný soubor mcp-media-*
+    # po ukončení nezůstane; IDE8 ho smaže po vysunutí, vložení jiného
+    # obrazu a ukončení (S37). Bez binárky 77 (SKIP).
+    add_test(
+        NAME    mcp_media_insert_b64_ini
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_media_insert_b64_ini.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_media_insert_b64_ini PROPERTIES
+        LABELS  "e2e;mcp;pipe;ide8;fdc;qd;cmt;cfg"
+        TIMEOUT 180
+        SKIP_RETURN_CODE 77
+    )
+
+    # Start bez prodlevy a ukončení hned po startu (S36): první pause po
+    # hello odpoví hned (dřív asi 1 s v pipe), shutdown hned po hello, po
+    # ping a po 300 ms uloží INI se stejnými sekcemi jako běh s pause (dřív
+    # INI neuložil); hlídač --headless --exit-after-frames 1. MCP pipe bez
+    # --no-save-ini, mz800emu. Bez binárky 77 (SKIP).
+    add_test(
+        NAME    mcp_start_shutdown_ini
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_start_shutdown_ini.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_start_shutdown_ini PROPERTIES
+        LABELS  "e2e;mcp;pipe;cfg"
+        TIMEOUT 180
+        SKIP_RETURN_CODE 77
+    )
+
+    # Vlákna háčků konfigurace (S47): s MZ800EMU_CFG_THREAD_AUDIT emulátor
+    # zapíše vlákno a vlastníka každého háčku; háčky modulů UI smí volat jen
+    # hlavní vlákno, háčky jádra po startu vlákna emulátoru jen to. MCP pipe
+    # a --headless --exit-after-frames 1, mz800emu. S48: settings_get klíčů
+    # UI (čte hlavní vlákno) i jádra, settings_set, uložení INI za běhu
+    # (testovací hák MZ800EMU_TEST_CFG_SAVE_MCP_CMD), MCP pipe a headless
+    # s MCP TCP. Bez binárky 77.
+    add_test(
+        NAME    mcp_cfg_thread_owner
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_cfg_thread_owner.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_cfg_thread_owner PROPERTIES
+        LABELS  "e2e;mcp;pipe;cfg"
+        TIMEOUT 120
+        SKIP_RETURN_CODE 77
+    )
+
+    # Volby oken Disassembly (disasm_main_*, disasm_extra<N>_* v sekci
+    # [DEBUGGER]) registruje ui_debugger_cfg_init(): starý INI bez nich je
+    # po běhu obsahuje s výchozími hodnotami, nevýchozí hodnoty se načtou
+    # a uloží zpět, háčky volá hlavní vlákno (kontrolní záznam vláken).
+    # Běhy --headless --exit-after-frames 1, mz800emu. Bez binárky 77.
+    add_test(
+        NAME    mcp_disasm_cfg_persist
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_disasm_cfg_persist.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_disasm_cfg_persist PROPERTIES
+        LABELS  "e2e;cfg;debugger"
+        TIMEOUT 120
+        SKIP_RETURN_CODE 77
+    )
+
+    # Úklid opuštěných dočasných souborů při startu: mcp-media-XXXXXX
+    # v dočasném adresáři systému (start MCP pipe) a <INI>.tmp-XXXXXX vedle
+    # INI (start bez --no-save-ini). Zmizí jen starý soubor přesného jména;
+    # čerstvý, podobně pojmenované a adresář zůstanou. Dočasný adresář
+    # systému test emulátoru podstrčí proměnnými TMP / TEMP / TMPDIR, mimo
+    # vlastní dočasný adresář nic nevytváří. mz800emu. Bez binárky 77.
+    add_test(
+        NAME    mcp_stale_temp_cleanup
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_stale_temp_cleanup.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_stale_temp_cleanup PROPERTIES
+        LABELS  "e2e;mcp;pipe;cfg"
+        TIMEOUT 120
+        SKIP_RETURN_CODE 77
+    )
+
+    # --mcp-pipe --help vypíše volby režimu pipe (g_pipe_known_options),
+    # ne tabulku hlavního programu s volbami, které pipe odmítne. Porovnává
+    # jména voleb ve výpisech --help, --mcp-pipe --help a --help --mcp-pipe;
+    # proces skončí před inicializací (žádné okno). Bez binárky 77.
+    add_test(
+        NAME    mcp_pipe_help
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_pipe_help.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_pipe_help PROPERTIES
+        LABELS  "e2e;mcp;pipe;cli"
+        TIMEOUT 120
+        SKIP_RETURN_CODE 77
+    )
+
+    # Quick Disk po přepnutí ze zavaděče Unicard na MZ-1F11 (periph_attach
+    # jako volba v menu, S36): vloží obraz z INI a cestu nechá (dřív prázdná
+    # mechanika a smazaná cesta), zpět na zavaděč cestu nemění, bez cesty
+    # v INI nic nevloží. S37: vysunutí zavaděče a bytes_b64 s neexistujícím
+    # obrazem v INI cestu MZ-1F11 nemění. MCP pipe bez --no-save-ini,
+    # mz800emu. Bez binárky 77.
+    add_test(
+        NAME    mcp_qd_unicard_switch
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_qd_unicard_switch.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_qd_unicard_switch PROPERTIES
+        LABELS  "e2e;mcp;pipe;qd;cfg"
+        TIMEOUT 180
+        SKIP_RETURN_CODE 77
+    )
     # CLI volby disketových mechanik --fdd, --fdd<N>, --fdd-readonly:
     # vložení do FDC0 i FDC1, nahrazení disku z INI, zápis cesty do INI,
     # read-only jen pro běh; chyby voleb (kód 1) a chyby při inicializaci
@@ -540,6 +830,25 @@ if(Python3_FOUND)
         TIMEOUT 300
     )
     message(STATUS "  tests/mcp: registered mcp_cli_fdd "
+                   "(Python ${Python3_VERSION})")
+
+    # CLI volby Quick Disku --qd a --qd-readonly: obraz .mzq a .qdf (vyrobí
+    # test), adresář (virtuální QD), nahrazení obrazu z INI a přepnutí ze
+    # zavaděče Unicard, cesta do INI, read-only jen pro běh, --no-save-ini,
+    # --run-mzf-device qd; chyby se stejnými kódy jako --fdd (1 a 3).
+    # mz1500emu celý scénář, mz800emu a mz700emu-pal část. Pipe a headless.
+    add_test(
+        NAME    mcp_cli_qd
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_qd.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_cli_qd PROPERTIES
+        LABELS  "e2e;mcp;pipe;qd"
+        TIMEOUT 300
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_cli_qd "
                    "(Python ${Python3_VERSION})")
 
     # Snapshot obnoví i čekající GDG událost (GitHub issue #6): stav po
@@ -643,6 +952,22 @@ if(Python3_FOUND)
         SKIP_RETURN_CODE 77
     )
 
+    # MZ-800, režim MZ-700: čtení přes RF s rovinou II, IV a SEARCH vidí latch
+    # čtvrtého video čtení buňky 39 posledního řádku. Měřicí program
+    # tests/data/mz700_vram_wf/wf700_meas2.mzf, hodnoty změřené na skutečném
+    # MZ-800. Pipe, bez TCP. Bez binárky 77.
+    add_test(
+        NAME    mcp_mz700_rf_latch
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_mz700_rf_latch.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_mz700_rf_latch PROPERTIES
+        LABELS  "e2e;mcp;pipe;gdg"
+        TIMEOUT 120
+        SKIP_RETURN_CODE 77
+    )
+
     # Záznamy vstupů pořízené verzí 1564848f (tests/data/replay) při 100 %
     # a 150 %: přehrání musí doběhnout do konce. Hlídá, že termín 20ms
     # události u starého snapshotu zůstává podle původní verze a že klíč
@@ -694,6 +1019,133 @@ if(Python3_FOUND)
         SKIP_RETURN_CODE 77
     )
     message(STATUS "  tests/mcp: registered mcp_audio_read "
+                   "(Python ${Python3_VERSION})")
+
+    # Výška tónu podle krystalu: tón CTC0 (režim 3) a PSG v sdl.wav
+    # i reference.wav do +-0,1 centu od krystal / dělič (MZ-800, MZ-1500,
+    # MZ-700 PAL a NTSC, pokud binárky existují); kmitočet přes okno 4 s.
+    # Pipe; měří obsah WAV zachycení, ne reálný čas, proto bez RUN_SERIAL.
+    add_test(
+        NAME    mcp_audio_crystal_pitch
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_audio_crystal_pitch.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_audio_crystal_pitch PROPERTIES
+        LABELS  "e2e;mcp;pipe;audio"
+        TIMEOUT 300
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_audio_crystal_pitch "
+                   "(Python ${Python3_VERSION})")
+
+    # Souvislá fáze zvukového výstupu: stálý tón PSG i CTC0 (PAL i NTSC)
+    # v sdl.wav bez postranních složek z délky bloků, výška a počet vzorků.
+    # Pipe, MAX SPEED; měří obsah WAV, ne reálný čas.
+    add_test(
+        NAME    mcp_audio_phase_sidebands
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_audio_phase_sidebands.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_audio_phase_sidebands PROPERTIES
+        LABELS  "e2e;mcp;pipe;audio"
+        TIMEOUT 300
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_audio_phase_sidebands "
+                   "(Python ${Python3_VERSION})")
+
+    # Výřezy emu_audio_capture_pcm po snímcích na sebe navazují (reference
+    # i SDL cesta, PAL i NTSC, 100 %, 50 % a 200 %). Pipe.
+    add_test(
+        NAME    mcp_audio_pcm_frames
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_audio_pcm_frames.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_audio_pcm_frames PROPERTIES
+        LABELS  "e2e;mcp;pipe;audio"
+        TIMEOUT 300
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_audio_pcm_frames "
+                   "(Python ${Python3_VERSION})")
+
+    # Vysoký tón PSG bez falešného basu v sdl.wav: průměr výchylky přes
+    # interval vzorku místo bodového vzorku (MZ-800, MZ-1500, nejhorší ze
+    # 6 fází mřížky bloků; děliče 28 až 45 nejvýš o 6 dB nad reference.wav,
+    # dělič 20 se zbytkovou chybou drženého konce snímku výkon pásma nejvýš
+    # o 12 dB). Pipe, asi 1 min.
+    add_test(
+        NAME    mcp_audio_psg_bass
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_audio_psg_bass.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_audio_psg_bass PROPERTIES
+        LABELS  "e2e;mcp;pipe;audio"
+        TIMEOUT 300
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_audio_psg_bass "
+                   "(Python ${Python3_VERSION})")
+
+    # Výřezy emu_audio_capture_pcm podle snímku z indexu hranic: rozsah
+    # i obsah snímku po přepsání souhrnu při vlastní rychlosti a její změně
+    # (PAL i NTSC), kontrakt konce zachycení (jen uzavřené snímky) a stav
+    # porovnání reference a SDL při vlastní rychlosti. Pipe, asi 70 s.
+    add_test(
+        NAME    mcp_audio_pcm_frame_index
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_audio_pcm_frame_index.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_audio_pcm_frame_index PROPERTIES
+        LABELS  "e2e;mcp;pipe;audio"
+        TIMEOUT 300
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_audio_pcm_frame_index "
+                   "(Python ${Python3_VERSION})")
+
+    # Čtení zachyceného zvuku po přepsání PCM (paměť PCM 1 s): výřez podle
+    # snímku vrátí jen zachované vzorky okna (zcela, částečně přepsaný
+    # i zachovaný snímek, 100, 50 a 200 %, oba proudy, PAL i NTSC,
+    # stránkování), souhrn porovná jen společné vzorky (lag 0 a 1 snímek,
+    # ruční i automatický konec) a živé čtení při běžícím zachycení.
+    # Pipe, asi 45 s.
+    add_test(
+        NAME    mcp_audio_pcm_overwrite
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_audio_pcm_overwrite.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_audio_pcm_overwrite PROPERTIES
+        LABELS  "e2e;mcp;pipe;audio"
+        TIMEOUT 300
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_audio_pcm_overwrite "
+                   "(Python ${Python3_VERSION})")
+
+    # Okno souhrnu zvuku podle uložených hranic snímků: pro každý snímek
+    # (MZ-800, MZ-1500, MZ-700 NTSC) okno souhrnu = výřez audio_capture_pcm,
+    # počet dvojic = průnik, sousedé navazují; pořadí worst_frames z PCM
+    # (i u dvousekundového stropu) a worst_frames_detail; klient rozbalující
+    # dvojice [snímek, diff_rms]. Pipe.
+    add_test(
+        NAME    mcp_audio_summary_window
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_audio_summary_window.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_audio_summary_window PROPERTIES
+        LABELS  "e2e;mcp;pipe;audio"
+        TIMEOUT 300
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_audio_summary_window "
                    "(Python ${Python3_VERSION})")
 
     # Záznam zápisů do paměti (ramlog) přes MCP: insn_pc, old/new, PUSH,
@@ -987,6 +1439,43 @@ if(Python3_FOUND)
     message(STATUS "  tests/mcp: registered mcp_headless_exit "
                    "(Python ${Python3_VERSION})")
 
+    # Konfigurační soubor, který program sám uložil, se načte bez varování
+    # (celý kořen konfigurace); staré nesmyslné hodnoty prvků BOOL se jednou
+    # nahradí výchozí; hodnoty 0 a [UNICARD] managed_fdc přežijí dva běhy.
+    # Běhy bez okna s ukládáním INI do dočasného adresáře; mz800emu nutný,
+    # binárky MZ-700 a MZ-1500, pokud jsou. Bez mz800emu 77.
+    add_test(
+        NAME    mcp_cfg_ini_roundtrip
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_cfg_ini_roundtrip.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_cfg_ini_roundtrip PROPERTIES
+        LABELS  "e2e;cli;config"
+        TIMEOUT 300
+        SKIP_RETURN_CODE 77
+    )
+
+    # Kontrola nových verzí při startu (S44, S44b): --headless a --mcp-pipe
+    # s novým i starším INI (perioda nevyplněná) kontrolu nespustí a
+    # perioda zůstane UNKNOWN; NEVER z INI platí dál; --no-version-check
+    # i zastaralý alias --no-first-run-windows vynechají i kontrolu, která
+    # by podle INI byla na řadě. S MZ_GUI_TESTS=1 i start s oknem: s
+    # --no-version-check bez výchozí periody, bez něj výchozí týdně a při
+    # prvním startu poslední kontrola dnešek (MCP TCP settings_get). Proxy
+    # na nepoužívaný místní port, žádná síť. Bez mz800emu 77.
+    add_test(
+        NAME    mcp_version_check_first_run
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_version_check_first_run.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_version_check_first_run PROPERTIES
+        LABELS  "e2e;cli;config"
+        TIMEOUT 300
+        SKIP_RETURN_CODE 77
+    )
+
     # Snapshot uloží a obnoví skrytý stav Z80 (WZ, čekající INT/NMI,
     # total_cycles); starý snapshot bez hidden_state nastaví výchozí
     # hodnoty resetu; snapshot hned po EI s aktivní linkou INT dá stejný
@@ -1079,23 +1568,128 @@ if(Python3_FOUND)
                    "(Python ${Python3_VERSION})")
 
     # -----------------------------------------------------------
-    # MZ-700: čekací takt při čtení z monitorové ROM (pipe)
+    # MZ-1500: překryv roviny PCG a CG-ROM v okně 0D000h (pipe)
     # -----------------------------------------------------------
-    # Podle měření na skutečném MZ-700 PAL (2026-11-24): čtecí cyklus z ROM
-    # 0000h až 0FFFh trvá o 1 T déle, když je ROM připojená; zápis, RAM na
-    # jejím místě (OUT 0E0h) a ostatní oblasti nečekají. MZ-1500 nečeká.
+    # Změřeno na stroji 2026-11-30: OUT 0E5h zapne překryv a příznak horní
+    # oblasti nemění, OUT 0E6h ho zruší a vrátí stav před 0E5h; překryv ruší
+    # jen 0E4h a 0E6h (0E0h až 0E3h mění jen stav pod ním). Navíc zápis do
+    # okna s CG-ROM (zahodí se) a snapshot s aktivním překryvem. Vlastní
+    # strojový kód v RAM.
     add_test(
-        NAME    mcp_mz700_rom_wait
+        NAME    mcp_mz1500_pcg_banking
         COMMAND ${Python3_EXECUTABLE}
-                ${CMAKE_CURRENT_SOURCE_DIR}/test_mz700_rom_wait.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_mz1500_pcg_banking.py
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     )
-    set_tests_properties(mcp_mz700_rom_wait PROPERTIES
+    set_tests_properties(mcp_mz1500_pcg_banking PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 180
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_mz1500_pcg_banking "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # MZ-1500: PA4 obvodu Z80 PIO = OUT0 čítače 0 bez inverze (pipe)
+    # -----------------------------------------------------------
+    # Podle schématu MZ-1500, chování BASICu (MUSIC) a měření na stroji
+    # 2026-11-30: PA4 = OUT0 bez inverze, PA5 = OUT2; přerušení brány A
+    # s úrovní HIGH přijde až po doběhnutí čítače 0 (PA4) i čítače 2 (PA5).
+    # Snapshot starší verze s GATE0 = 1 při 0E008h = 0 se načte s GATE0 = 0.
+    add_test(
+        NAME    mcp_mz1500_pio_pa4
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_mz1500_pio_pa4.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_mz1500_pio_pa4 PROPERTIES
         LABELS  "e2e;mcp;pipe"
         TIMEOUT 120
         SKIP_RETURN_CODE 77
     )
-    message(STATUS "  tests/mcp: registered mcp_mz700_rom_wait "
+    message(STATUS "  tests/mcp: registered mcp_mz1500_pio_pa4 "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # MZ-1500: skládání barvy bodu - text, vrstva PCG, paleta 0F1h (pipe)
+    # -----------------------------------------------------------
+    # Změřeno na stroji 2026-11-30 (konektor T-6): paleta působí na výslednou
+    # barvu (text i PCG, i při 0F0h bit 0 = 0), index 0 PCG je vždy průhledný,
+    # bit 1 portu 0F0h staví PCG nad popředí textu, okraj černý. Paleta po
+    # resetu identita (na stroji neměřeno). Vlastní obsah VRAM a rovin PCG.
+    add_test(
+        NAME    mcp_mz1500_pcg_colors
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_mz1500_pcg_colors.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_mz1500_pcg_colors PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 120
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_mz1500_pcg_colors "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # MZ-1500: obraz Quick Disku QDF, zavedení a ochrana proti zápisu (pipe)
+    # -----------------------------------------------------------
+    # Test si obraz QDF vyrobí z vlastního programu (pravé CRC-16/ARC),
+    # zavede ho z nabídky IPL klávesou Q, ověří ochranu proti zápisu (SIO
+    # RR0 CTS = 0) a že se soubor .qdf nezměnil.
+    add_test(
+        NAME    mcp_mz1500_qdf
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_mz1500_qdf.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_mz1500_qdf PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 150
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_mz1500_qdf "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # MZ-700 a MZ-1500: čekací takt při čtení z monitorové ROM (pipe)
+    # -----------------------------------------------------------
+    # Podle měření na skutečném MZ-700 PAL (2026-11-24) a MZ-1500 (2026-11-25):
+    # čtecí cyklus z ROM 0000h až 0FFFh trvá o 1 T déle, když je ROM připojená;
+    # zápis, RAM na jejím místě (OUT 0E0h) a ostatní oblasti nečekají. MZ-800
+    # nečeká (změřeno 2026-11-25, v režimu MZ-700 i MZ-800).
+    add_test(
+        NAME    mcp_rom_wait
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_rom_wait.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_rom_wait PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 180
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_rom_wait "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # MZ-800: vektor IM 2 bez Z80 PIO = poslední bajt na sběrnici (pipe)
+    # -----------------------------------------------------------
+    # Ověřovací program tests/data/im2_vector/im2_vector.mzf dal na skutečném
+    # MZ-800 (2026-11-26): bit 0 vektoru se nemaskuje; duch sběrnice je
+    # poslední bajt čtení i zápisu paměti a I/O; v HALT bajt za HALT.
+    add_test(
+        NAME    mcp_im2_vector
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_im2_vector.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_im2_vector PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 180
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_im2_vector "
                    "(Python ${Python3_VERSION})")
 
     # -----------------------------------------------------------
@@ -2012,6 +2606,24 @@ if(Python3_FOUND)
                    "(Python ${Python3_VERSION})")
 
     # -----------------------------------------------------------
+    # Breakpoint na obsazené adrese: bp_add a bp_create_with_init hlásí
+    # enabled / conflict_id / warning, MEM_W se kvůli PC_EXEC nevypne,
+    # addr_hex v bp_add, bp_create_with_init, bp_list, run_until_addr (pipe)
+    # -----------------------------------------------------------
+    add_test(
+        NAME    mcp_bp_dup
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_bp_dup.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_bp_dup PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 120
+    )
+    message(STATUS "  tests/mcp: registered mcp_bp_dup "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
     # Otisk stroje machine_hash a úplnost revize stavu (pipe): u všech
     # nástrojů druhu MUTATES "změnil se otisk => změnila se state_rev",
     # čtecí nástroje nemění otisk ani revizi, ABA.
@@ -2030,6 +2642,190 @@ if(Python3_FOUND)
                    "(Python ${Python3_VERSION})")
 
     # -----------------------------------------------------------
+    # Uložení a načtení snapshotu nezmění stav stroje (pipe): otisk před
+    # uložením = otisk po prvním i druhém načtení, i uprostřed snímku.
+    # -----------------------------------------------------------
+    add_test(
+        NAME    mcp_snapshot_roundtrip
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_snapshot_roundtrip.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_snapshot_roundtrip PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 180
+    )
+    message(STATUS "  tests/mcp: registered mcp_snapshot_roundtrip "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # Číslo kroku (time.step): krok vpřed +1, snapshot ho obnoví, reset ho
+    # nenuluje, záznam zastavení nese start_step a stop_step.
+    # -----------------------------------------------------------
+    add_test(
+        NAME    mcp_step_count
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_step_count.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_step_count PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 180
+    )
+    message(STATUS "  tests/mcp: registered mcp_step_count "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # Krok zpět při přehrávání (step_back): invariant N kroků vpřed a zpět
+    # (číslo kroku, čas, PC, otisk stroje) na sdílených programech
+    # tt_programs.py, count, začátek osy, přerušení, breakpoint v cestě.
+    # -----------------------------------------------------------
+    add_test(
+        NAME    mcp_step_back
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_step_back.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_step_back PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 900
+    )
+    # Totéž na ostatních platformách (bez bodu s paletou MZ-800).
+    foreach(_sb_bin mz700emu-pal mz1500emu)
+        add_test(
+            NAME    mcp_step_back_${_sb_bin}
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/test_step_back.py ${_sb_bin}
+            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        )
+        set_tests_properties(mcp_step_back_${_sb_bin} PROPERTIES
+            LABELS  "e2e;mcp;pipe"
+            TIMEOUT 900
+        )
+    endforeach()
+    message(STATUS "  tests/mcp: registered mcp_step_back "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # Checkpointy kroku zpět: rozpočet paměti a ředění na dlouhém záznamu,
+    # krátký checkpoint u cíle, začátek osy, zásobník volání po kroku zpět.
+    # -----------------------------------------------------------
+    add_test(
+        NAME    mcp_tt_checkpoints
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_tt_checkpoints.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_tt_checkpoints PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 900
+    )
+    message(STATUS "  tests/mcp: registered mcp_tt_checkpoints "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # Režim historie: krok zpět při běžném ladění bez záznamu (osa na
+    # pozadí), řezy, poloha v minulosti, on_history_change, history_config.
+    # -----------------------------------------------------------
+    add_test(
+        NAME    mcp_history
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_history.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_history PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 900
+    )
+    message(STATUS "  tests/mcp: registered mcp_history "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # Zpětný Step Over, Step Out a Run to Cursor nad osou historie (pipe):
+    # zrcadlo step_over, rekurze, přerušení, triky se zásobníkem, mez.
+    # -----------------------------------------------------------
+    add_test(
+        NAME    mcp_step_back_over
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_step_back_over.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_step_back_over PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 900
+    )
+    message(STATUS "  tests/mcp: registered mcp_step_back_over "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # Běh zpět k zásahu breakpointu (pipe): PC, podmínka, MEM_W,
+    # bez vedlejších efektů, zásah na hranici checkpointu, mez.
+    # -----------------------------------------------------------
+    add_test(
+        NAME    mcp_reverse_continue
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_reverse_continue.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_reverse_continue PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 900
+    )
+    message(STATUS "  tests/mcp: registered mcp_reverse_continue "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # Dotaz last_write (pipe): ramlog a průchod dají totéž, stroj se
+    # nezmění, nenalezeno s rozsahem, only_changes, seek, lastwriter().
+    # -----------------------------------------------------------
+    add_test(
+        NAME    mcp_last_write
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_last_write.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_last_write PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 900
+    )
+    message(STATUS "  tests/mcp: registered mcp_last_write "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # Řetěz os historie (pipe, E3b): krok zpět přes zápis v pauze
+    # a zpět vpřed, zásah v minulosti, tři hranice, Continue přes
+    # hranici, tvrdý řez, rozpočet.
+    # -----------------------------------------------------------
+    add_test(
+        NAME    mcp_history_chain
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_history_chain.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_history_chain PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 900
+    )
+    message(STATUS "  tests/mcp: registered mcp_history_chain "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # Poloha řádku historie instrukcí, záložky a history_back (pipe, E6).
+    # -----------------------------------------------------------
+    add_test(
+        NAME    mcp_history_bookmark
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_history_bookmark.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_history_bookmark PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 900
+    )
+    message(STATUS "  tests/mcp: registered mcp_history_bookmark "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
     # Quick Disk přes media_insert (pipe): neexistující obraz beze změny,
     # přepnutí na MZ-1F11 se ohlásí, ro, eject.
     # -----------------------------------------------------------
@@ -2044,6 +2840,23 @@ if(Python3_FOUND)
         TIMEOUT 120
     )
     message(STATUS "  tests/mcp: registered mcp_media_qd "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # Plotter MZ-1P16 v --headless (S12 Z2): bez okna zůstane připojený
+    # podle startu (INI [MZ1P16] active); v GUI o připojení rozhoduje okno
+    # -----------------------------------------------------------
+    add_test(
+        NAME    mcp_plotter_headless
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_plotter_headless.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_plotter_headless PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 120
+    )
+    message(STATUS "  tests/mcp: registered mcp_plotter_headless "
                    "(Python ${Python3_VERSION})")
 
     # -----------------------------------------------------------
@@ -2126,6 +2939,29 @@ if(Python3_FOUND)
                    "(Python ${Python3_VERSION})")
 
     # -----------------------------------------------------------
+    # Test 7g: run(frames) a deadline přesně i při čekání u VRAM (pipe)
+    # -----------------------------------------------------------
+    # Regrese: procesor, který neustále čeká u VRAM (MZ-1500: LDIR do
+    # roviny PCG, jako mazání PCG po startu), zpracoval konec snímku
+    # uvnitř instrukce a per-event blok s kontrolou cíle run(frames)
+    # a drainem dbgapi se nespustil asi 10 snímků; run(frames=1) doběhl
+    # 10 až 11 snímků. Pro všechny nalezené binárky: 20x run(1), 3x run(7)
+    # a deadline frames=5 přesně. Bez binárek 77 (SKIP).
+    add_test(
+        NAME    mcp_run_frames_vram_wait
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_run_frames_vram_wait.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_run_frames_vram_wait PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 300
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_run_frames_vram_wait "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
     # Test 7b: omezená odpověď MCP při zaseknutém emu vlákně
     # -----------------------------------------------------------
     # Testovací háček (proměnné prostředí MZ800EMU_TEST_STALL_*) zasekne
@@ -2166,6 +3002,31 @@ if(Python3_FOUND)
         SKIP_RETURN_CODE 77
     )
     message(STATUS "  tests/mcp: registered mcp_gui_no_audio "
+                   "(Python ${Python3_VERSION}, needs MZ_GUI_TESTS=1)")
+
+    # -----------------------------------------------------------
+    # Zavření hlavního okna během inicializace emulátoru i po ní (S38)
+    # -----------------------------------------------------------
+    # Spustí GUI mz800emu opakovaně (otevře okno) a zavře hlavní okno
+    # WM_CLOSE podle HWND 0,27 až 0,75 s po spuštění (60 běhů) a 0,8 až
+    # 2,0 s po zviditelnění (10 běhů); kód procesu 0 a INI shodné
+    # s referenčním během. Dřív MyImGui uvolněná při zničení okna
+    # (g_gui dál ukazoval do uvolněné paměti): pád, prázdné INI, chybné
+    # hodnoty viditelnosti oken. Jen Windows a jen s MZ_GUI_TESTS=1,
+    # jinak 77 (SKIP).
+    add_test(
+        NAME    mcp_gui_close_during_init
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_gui_close_during_init.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_gui_close_during_init PROPERTIES
+        LABELS  "e2e;gui"
+        TIMEOUT 600
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_gui_close_during_init "
                    "(Python ${Python3_VERSION}, needs MZ_GUI_TESTS=1)")
 else()
     message(STATUS "  tests/mcp: mcp_pipe_e2e SKIPPED "

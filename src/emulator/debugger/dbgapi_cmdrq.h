@@ -43,6 +43,8 @@
 #include "machine_hash.h"
 #include "debugger/trace/cputrack.h"
 #include "debugger/coverage/coverage.h"
+#include "debugger/timetravel/timetravel.h"
+#include "replay.h"
 #include "hw-generic/cmt/cmt_tmz_analyze.h"
 #include "hw-generic/cmt/cmt_tmz_meta.h"
 #include "mzarch/bootstrap_device.h"
@@ -219,16 +221,30 @@ typedef enum en_DBGAPI_CMD
     /* === mutant mcp-server V1.B.1: Media Tools =========================
      *
      * Sjednocený přístup k media operacím (CMT pásek, FDC disk, QD disk,
-     * IDE8 HDD obraz). Handler v dbgapi.c dispatchuje podle slot stringu
-     * na příslušné hw-generic API:
-     *   - cmt   -> cmt_open_file_by_extension / cmt_eject
-     *   - cmthack (load_mzf) -> cmthack_load_mzf_filename (instant load)
-     *   - fdc0/fdc1 -> fdc_mount_dskfile / fdc_umount
-     *   - qd    -> qdisk_open (přes CFGELM) / qdisk_umount
-     *   - ide8  -> ide8_drive_open_image / ide8_drive_close_image
+     * IDE8 HDD obraz). MCP dispatch převede jméno slotu na
+     * en_DBGAPI_MEDIA_SLOT, handler v dbgapi.c volá hw-generic API
+     * (INSERT / EJECT; STATE jen čte stav mechanik):
+     *   - cmt   -> dbgapi_cmt_open_file (cmt_open_file) / dbgapi_cmt_eject
+     *   - load_mzf -> cmthack (instant load hlavičky a těla do RAM)
+     *   - run_mzf  -> mzarch_main_reset_and_run_mzf (reset a spuštění
+     *                 jako CLI --run-mzf)
+     *   - fdc0/fdc1 -> fdc_mount_dskfile (s keep_cfg
+     *                  fdc_mount_dskfile_keep_cfg) / fdc_umount
+     *   - qd    -> qdisk_apply_connection (přepnutí na MZ-1F11),
+     *              qdisk_set_write_protected + qdisk_mount_path (s keep_cfg
+     *              qdisk_mount_image_keep_cfg) / qdisk_umount
+     *   - ide8  -> ide8_drive_insert_image (s keep_cfg
+     *              ide8_drive_open_image, s filepath_is_temp
+     *              ide8_drive_open_temp_image - IDE8 dočasný soubor
+     *              převezme a smaže) / ide8_drive_close_image
+     * Vložení s cestou ukládá cestu do INI jako výběr v GUI (zápis při
+     * ukončení), do historie médií [RECENT_MEDIA] MCP nezapisuje
+     * (recent_media_suspend()).
      *
      * Pro buffer (bytes_b64) load: MCP dispatch dekóduje base64 do dočasného
-     * tmp souboru a předá filepath. Media subsystem nemá in-memory load API.
+     * souboru mcp-media-XXXXXX, předá filepath a u INSERT nastaví keep_cfg
+     * (nastavení mechaniky se nemění, viz st_DBGAPI_MEDIA_PARAM). Media
+     * subsystem nemá in-memory load API.
      */
     DBGAPI_CMD_MEDIA_LOAD_MZF,       /* CMT hack instant load MZF do RAM - data_ptr: st_DBGAPI_MEDIA_PARAM* (slot ignorován, filepath povinný) */
     DBGAPI_CMD_MEDIA_LOAD_BINARY,    /* Raw bytes do Z80 paměti na addr - data_ptr: st_DBGAPI_MEDIA_PARAM* (filepath + load_addr) */
@@ -828,6 +844,17 @@ typedef enum en_DBGAPI_CMD
     DBGAPI_CMD_CMT_LOAD_DIRECTLY,      /* Výběr bloku a režim Direct najednou (cmt_load_directly_apply) - data_ptr: st_DBGAPI_CMT_LOAD_DIRECTLY_PARAM* */
     DBGAPI_CMD_CMT_TAPE_STEP,          /* Krok na další / předchozí / první přehratelný blok (cmt_tape_step_block, cmt_tape_seek_block) - data_ptr: st_DBGAPI_CMT_TAPE_STEP_PARAM* */
 
+    /* Uložení INI za běhu, první fáze (dbgapi_ui_cfg_save_runtime()): sběr
+     * hodnot modulů konfigurace jádra na vlákně emulátoru
+     * (cfgmain_runtime_collect_core()). Stav stroje nemění. Bez dat. */
+    DBGAPI_CMD_CFG_COLLECT_CORE,       /* Sběr konfigurace jádra pro uložení INI za běhu - data_ptr: NULL */
+
+    /* Krokování zpět (timetravel.h) */
+    DBGAPI_CMD_STEP_BACK,              /* Krok zpět o N kroků, zpětný Step Over / Step Out / Run to Cursor, Reverse Continue, last_write (mode) - data_ptr: st_DBGAPI_STEP_BACK_PARAM*, result_ptr: st_DBGAPI_RUN_START_RESULT* nebo NULL */
+    DBGAPI_CMD_HISTORY_INFO,           /* Stav osy pro krok zpět - data_ptr: st_DBGAPI_HISTORY_INFO_PARAM* */
+    DBGAPI_CMD_HISTORY_CONFIG,         /* Režim historie: zapnutí z MCP, rozpočet, interval, převzetí řízení v minulosti - data_ptr: st_DBGAPI_HISTORY_CONFIG_PARAM* */
+    DBGAPI_CMD_HISTORY_BOOKMARK,       /* Záložky poloh na ose (timetravel_bookmark_*): nastavení, smazání, výpis, čtení - data_ptr: st_DBGAPI_HISTORY_BOOKMARK_PARAM* */
+
     /* Zarážka: počet příkazů, sama není příkaz. Nové příkazy patří PŘED
      * ni. Každý příkaz musí mít řádek v tabulce vlastností
      * (dbgapi_cmd_props.c: druh pro revizi stavu, třída záznamu vstupů);
@@ -1138,11 +1165,19 @@ typedef struct st_DBGAPI_MEM_PARAM
     st_DBGAPI_WRITE_COND *cond; /**< (IN/OUT) Podmínka zápisu (jen MEM_WRITE_FORCE), NULL = bez podmínky. */
 } st_DBGAPI_MEM_PARAM;
 
-/* Parametr pro CMD_BP_ADD / CMD_BP_REMOVE */
+/**
+ * @brief Parametr pro CMD_BP_ADD / CMD_BP_REMOVE.
+ *
+ * Vstup: @c addr (ADD), @c id (REMOVE). Výstup CMD_BP_ADD: @c id přiděleného
+ * breakpointu, @c enabled a @c conflict_id. Výstupní pole CMD_BP_REMOVE
+ * nečte ani nepíše.
+ */
 typedef struct st_DBGAPI_BP_PARAM
 {
-    uint16_t addr; /* Adresa breakpointu */
-    int id;        /* ID breakpointu (kladné číslo) */
+    uint16_t addr;   /**< Adresa breakpointu */
+    int id;          /**< ID breakpointu (kladné číslo) */
+    bool enabled;    /**< Výstup ADD: skutečný stav po přidání (false = adresu drží jiný PC_EXEC BP) */
+    int conflict_id; /**< Výstup ADD: ID breakpointu, který adresu drží (breakpoints_pc_conflict_id()), 0 = žádný */
 } st_DBGAPI_BP_PARAM;
 
 /* Parametr pro CMD_DASM */
@@ -1896,6 +1931,10 @@ typedef struct st_DBGAPI_BP_UPDATE_PARAM
      * FWD_TRACE_SAVE; ostatní pole BP se nedotýkají. */
     uint32_t fwd_min_interval_ms; /**< UM_FWD_MIN_INTERVAL_MS (0 = global/built-in default) */
     uint32_t fwd_max_fires;       /**< UM_FWD_MAX_FIRES (0 = neomezeno) */
+
+    /* === Výstup CMD_BP_CREATE_WITH_INIT (UPDATE je nepíše) === */
+    bool out_enabled;        /**< Skutečný stav nového BP po aplikaci všech polí */
+    int out_conflict_id;     /**< ID breakpointu, který adresu v mapě PC drží (breakpoints_pc_conflict_id()), 0 = žádný */
 } st_DBGAPI_BP_UPDATE_PARAM;
 
 /* ============================================================================
@@ -3574,8 +3613,10 @@ typedef enum en_DBGAPI_MEDIA_SLOT
  *
  * Vlastnictví: caller (MCP dispatch.c) alokuje stringy přes g_strdup
  * a po návratu z submit je uvolňuje. Handler v dbgapi.c stringy POUZE čte.
+ * Vlastnictví dočasného souboru `filepath` na disku (ne řetězce) může
+ * handler INSERT převzít, viz filepath_is_temp a out_temp_taken.
  *
- * @field slot         IN: cílový slot. Pro LOAD_MZF / LOAD_BINARY = NONE.
+ * @field slot        IN: cílový slot. Pro LOAD_MZF / LOAD_BINARY = NONE.
  * @field filepath     IN: cesta k souboru. Při insert/eject prázdná =
  *                     ekvivalent eject. Pro buffer variantu MCP vrstva
  *                     předá tmp file path.
@@ -3583,6 +3624,28 @@ typedef enum en_DBGAPI_MEDIA_SLOT
  *                     pro ostatní CMD.
  * @field read_only    IN: 1 = R/O mount (pokud subsystem podporuje, jinak
  *                     ignorováno).
+ * @field keep_cfg     IN: jen INSERT: 1 = `filepath` je dočasný soubor
+ *                     (MCP `bytes_b64`), nastavení mechaniky se nemění:
+ *                     disketa nezapíše cestu do INI (ani při neúspěchu ji
+ *                     nevyčistí), Quick Disk nezapíše cestu ani ochranu
+ *                     proti zápisu (`read_only` platí jen pro vložený
+ *                     obraz) a cestu nesmaže ani přepnutím ze zavaděče
+ *                     Unicard (qdisk_mount_image_keep_cfg()), IDE8
+ *                     nezmění `hdd0_filepath`. 0 = vložení
+ *                     s cestou, nastavení jako výběr v GUI. Nulová
+ *                     inicializace = 0.
+ * @field filepath_is_temp IN: jen INSERT: 1 = `filepath` je dočasný soubor,
+ *                     který vytvořil volající (MCP `bytes_b64`,
+ *                     `mcp-media-XXXXXX`) a smí ho převzít slot, který
+ *                     obraz drží otevřený (IDE8, ide8_drive_open_temp_image():
+ *                     soubor smaže při vysunutí, vložení jiného obrazu,
+ *                     odpojení disku a ukončení). 0 = soubor od uživatele
+ *                     nebo z INI, nikdy se nepřebírá ani nemaže. Nulová
+ *                     inicializace = 0.
+ * @field out_temp_taken OUT: jen INSERT: 1 = slot dočasný soubor převzal
+ *                     (filepath_is_temp a úspěšné vložení do IDE8);
+ *                     volající ho pak NESMÍ smazat. 0 = soubor zůstal
+ *                     volajícímu (smaže ho sám). Caller nuluje.
  * @field out_size     OUT: velikost nahraných dat v bajtech. Pro LOAD_MZF
  *                     = fsize z MZF hlavičky (= délka body bloku), pro
  *                     LOAD_BINARY = počet zapsaných bajtů. 0 pokud neznámé.
@@ -3637,6 +3700,9 @@ typedef struct st_DBGAPI_MEDIA_PARAM
     const char          *filepath;
     uint16_t             load_addr;
     uint8_t              read_only;
+    uint8_t              keep_cfg;
+    uint8_t              filepath_is_temp;
+    uint8_t              out_temp_taken;
     uint8_t              has_device;
     st_BOOTDEV_CHOICE    device;
     uint16_t             out_bc;
@@ -3704,6 +3770,13 @@ typedef enum en_DBGAPI_SETTINGS_TYPE
 #define DBGAPI_SETTINGS_ERR_REPLAY (-6)
 /** @brief out_result SETTINGS_SET: `CMTHACK/direct_save` s deckem kazety mimo STOP. */
 #define DBGAPI_SETTINGS_ERR_NOT_STOPPED (-7)
+/**
+ * @brief out_result SETTINGS_GET: prvek patří UI (CFGOWNER_UI), vlákno emulátoru ho nečte.
+ *
+ * Handler vyplní out_ui_elm; hodnotu přečte volající na vlákně UI funkcí
+ * dbgapi_settings_get_ui_owned() (MCP dispatch přes cfgmain_ui_call()).
+ */
+#define DBGAPI_SETTINGS_UI_OWNED (-8)
 
 /**
  * @brief Společný parametr pro DBGAPI_CMD_SETTINGS_GET / SETTINGS_SET.
@@ -3728,8 +3801,13 @@ typedef enum en_DBGAPI_SETTINGS_TYPE
  *   -2  = modul neexistuje
  *   -3  = element neexistuje v modulu
  *   -4  = type-coerce hodnoty selhal (= např. "abc" do UNSIGNED)
- *   -5  = klíč není live-settable (vyhrazeno; whitelist hlídá MCP vrstva,
- *         handler tento kód dnes nevrací)
+ *   -5  = klíč není live-settable: SETTINGS_SET prvku vlastníka UI
+ *         (CFGOWNER_UI; jeho hodnotu a navázanou proměnnou smí měnit jen
+ *         vlákno UI). Ostatní klíče hlídá whitelist MCP vrstvy, který
+ *         žádný prvek UI neobsahuje.
+ *   -8  = DBGAPI_SETTINGS_UI_OWNED: jen SETTINGS_GET, prvek vlastníka UI;
+ *         out_ui_elm je vyplněný, out_value a out_live ne (čte se na
+ *         vlákně UI, dbgapi_settings_get_ui_owned())
  *   -6  = DBGAPI_SETTINGS_ERR_REPLAY: jen `CMTHACK/direct_save`, běží
  *         záznam nebo přehrávání vstupů (pravidlo zásahu menu)
  *   -7  = DBGAPI_SETTINGS_ERR_NOT_STOPPED: jen `CMTHACK/direct_save`,
@@ -3755,7 +3833,25 @@ typedef struct st_DBGAPI_SETTINGS_PARAM
     en_DBGAPI_SETTINGS_TYPE  out_type;     /**< OUT: typový kód elementu. */
     int                      out_result;   /**< OUT: 0 = OK, jinak chybový kód (viz výše). */
     const char              *out_applies;  /**< OUT (jen SET volby zařízení devbus): "now" (DEVBUS_APPLY_LIVE) / "on_connect" (DEVBUS_APPLY_CONNECT), jinak NULL; statický řetězec. */
+    void                    *out_ui_elm;   /**< OUT (jen GET s out_result DBGAPI_SETTINGS_UI_OWNED): nalezený prvek (st_CFGELEMENT *) pro dbgapi_settings_get_ui_owned(); platí do zrušení konfigurace. */
 } st_DBGAPI_SETTINGS_PARAM;
+
+/**
+ * @brief Dokončí SETTINGS_GET prvku vlastníka UI na vlákně UI.
+ *
+ * Přečte hodnotu prvku p->out_ui_elm a navázanou číselnou proměnnou
+ * stejně jako handler SETTINGS_GET u prvku jádra: vyplní out_value,
+ * out_live, out_type a out_result (0, nebo -3 u nepodporovaného typu).
+ *
+ * @param p Parametr, který handler SETTINGS_GET vrátil s out_result
+ *          DBGAPI_SETTINGS_UI_OWNED (module, element a out_ui_elm platné).
+ * @return true = přečteno (out_result 0).
+ * @pre Vlákno UI (hlavní vlákno): hodnoty prvků UI a jejich proměnné mění
+ *      jen ono. Konfigurace existuje (před cfgmain_exit_finish();
+ *      cfgmain_ui_call() to zaručuje).
+ * @post out_value a out_live alokované přes g_strdup, uvolňuje volající.
+ */
+bool dbgapi_settings_get_ui_owned ( st_DBGAPI_SETTINGS_PARAM *p );
 
 
 /**
@@ -4032,6 +4128,105 @@ typedef struct st_DBGAPI_RUN_UNTIL_TICKS_PARAM
     uint64_t now_ticks;    /* OUT: čas GDG v okamžiku příkazu. */
     bool reached_now;      /* OUT: true = cíl už dosažen, běh se nespustil. */
 } st_DBGAPI_RUN_UNTIL_TICKS_PARAM;
+
+
+/**
+ * @brief Parametr pro DBGAPI_CMD_STEP_BACK (timetravel.h).
+ *
+ * V pauze spustí operaci podle `mode` (timetravel_start()): krok zpět
+ * o `count` kroků (INTO), zpětný Step Over, Step Out nebo Run to Cursor na
+ * `addr`, běh zpět k zásahu breakpointu (REVERSE) nebo dotaz na poslední
+ * zápis do `addr` .. `addr_end` (LAST_WRITE), s mezí hledání `max_frames`
+ * a `timeout_ms`. `start` říká, zda se
+ * operace rozběhla (výsledek pak přijde po přistání s důvodem step_back,
+ * timetravel_last_result()), nebo je výsledek hned v `result`. Za běhu
+ * emulace příkaz jen pozastaví (result_ptr status DBGAPI_RUN_TO_PAUSED_ONLY).
+ */
+typedef struct st_DBGAPI_STEP_BACK_PARAM
+{
+    uint32_t count;                 /* IN: počet kroků (1 .. TIMETRAVEL_MAX_COUNT), jen mode INTO. */
+    int mode;                       /* IN: en_TIMETRAVEL_MODE (0 = INTO; nulová inicializace = krok zpět). */
+    uint16_t addr;                  /* IN: adresa pro mode TO_ADDR. */
+    uint32_t max_frames;            /* IN: mez hledání ve snímcích osy (0 = výchozí TIMETRAVEL_DEFAULT_MAX_FRAMES). */
+    uint32_t timeout_ms;            /* IN: mez hledání v ms hostitele (0 = bez meze). */
+    uint16_t addr_end;              /* IN: LAST_WRITE: poslední adresa rozsahu (< addr = jen addr). */
+    bool only_changes;              /* IN: LAST_WRITE: zápis téže hodnoty se nepočítá. */
+    bool seek;                      /* IN: LAST_WRITE: po nálezu přistát před zapisující instrukcí. */
+    bool force_scan;                /* IN: LAST_WRITE: vždy průchod, ne ramlog. */
+    uint64_t before_step;           /* IN: LAST_WRITE: jen zápisy před tímto krokem (0 = výchozí bod). */
+    uint64_t step;                  /* IN: GOTO: cílový krok. */
+    int start;                      /* OUT: en_TIMETRAVEL_START. */
+    st_TIMETRAVEL_RESULT result;    /* OUT: výsledek (hotový u START_DONE a START_ERROR, jinak rozpracovaný). */
+} st_DBGAPI_STEP_BACK_PARAM;
+
+
+/** @brief Operace DBGAPI_CMD_HISTORY_BOOKMARK. */
+typedef enum en_DBGAPI_HISTORY_BOOKMARK_OP
+{
+    DBGAPI_HISTORY_BOOKMARK_SET = 0, /**< Pojmenovat aktuální polohu (timetravel_bookmark_set()). */
+    DBGAPI_HISTORY_BOOKMARK_DELETE,  /**< Smazat záložku `name`. */
+    DBGAPI_HISTORY_BOOKMARK_LIST,    /**< Výpis do `items`, počet `count`; k tomu `back_depth`. */
+    DBGAPI_HISTORY_BOOKMARK_GET      /**< Záložka `name` do `items[0]`. */
+} en_DBGAPI_HISTORY_BOOKMARK_OP;
+
+
+/**
+ * @brief Parametr pro DBGAPI_CMD_HISTORY_BOOKMARK: záložky poloh na ose (timetravel.h).
+ *
+ * Skok na záložku je DBGAPI_CMD_STEP_BACK s mode GOTO a `step` záložky.
+ */
+typedef struct st_DBGAPI_HISTORY_BOOKMARK_PARAM
+{
+    int op;                                          /* IN: en_DBGAPI_HISTORY_BOOKMARK_OP. */
+    char name[TIMETRAVEL_BOOKMARK_NAME];             /* IN: jméno (SET, DELETE, GET). */
+    int status;                                      /* OUT: en_TIMETRAVEL_BM_STATUS. */
+    unsigned count;                                  /* OUT: počet platných položek `items`. */
+    unsigned back_depth;                             /* OUT (LIST): platné předchozí polohy (timetravel_back_depth()). */
+    st_TIMETRAVEL_BOOKMARK items[TIMETRAVEL_BOOKMARK_MAX]; /* OUT: záložky (LIST), záložka (SET, GET: items[0]). */
+} st_DBGAPI_HISTORY_BOOKMARK_PARAM;
+
+
+/**
+ * @brief Parametr pro DBGAPI_CMD_HISTORY_INFO: stav osy pro krok zpět.
+ *
+ * Invariant: `available` = krok zpět je možný; jinak `reason` jmenuje důvod.
+ */
+typedef struct st_DBGAPI_HISTORY_INFO_PARAM
+{
+    bool available;           /* OUT: krok zpět je možný. */
+    const char *source;       /* OUT: zdroj osy: "mzr_play", "history" nebo "none" (statický řetězec). */
+    const char *reason;       /* OUT: proč krok zpět nejde ("no_history", "deviated", "disabled", "freeze",
+                               *      "mzr", "waiting", "start"), jinak "". */
+    uint64_t begin_step;      /* OUT: číslo kroku na začátku osy. */
+    uint64_t begin_ticks;     /* OUT: čas GDG na začátku osy. */
+    uint64_t step;            /* OUT: aktuální číslo kroku. */
+    uint64_t ticks;           /* OUT: aktuální čas GDG. */
+    uint32_t frame;           /* OUT: aktuální snímek osy. */
+    uint32_t end_frame;       /* OUT: délka osy ve snímcích. */
+    uint32_t checkpoints;     /* OUT: počet checkpointů v paměti. */
+    bool busy;                /* OUT: právě běží operace kroku zpět. */
+    uint16_t pc;              /* OUT: PC (další instrukce). */
+    uint64_t screens;         /* OUT: g_gdg.total_elapsed.screens (snímek od startu emulátoru). */
+    uint32_t frame_ticks;     /* OUT: takty GDG od začátku snímku. */
+    st_REPLAY_HIST_STATUS hist; /* OUT: stav osy historie (replay_hist_get_status()). */
+} st_DBGAPI_HISTORY_INFO_PARAM;
+
+
+/**
+ * @brief Parametr pro DBGAPI_CMD_HISTORY_CONFIG (replay_hist_config()).
+ *
+ * Záporná nebo nulová hodnota = beze změny. Chyba nechá vše beze změny.
+ */
+typedef struct st_DBGAPI_HISTORY_CONFIG_PARAM
+{
+    int enabled;              /* IN: 1 = osu zapnout i bez debuggeru, 0 = zrušit zapnutí z MCP, < 0 = beze změny. */
+    int budget_mb;            /* IN: strop paměti osy v MB, <= 0 = beze změny. */
+    int interval;             /* IN: interval checkpointů osy ve snímcích, <= 0 = beze změny. */
+    bool truncate_here;       /* IN: převzít řízení v minulosti (zkrácení osy v bodě now, dál živě). */
+    bool set_setting;         /* IN: změnit nastavení `setting` (false = beze změny; nulová inicializace nic nemění). */
+    int setting;              /* IN: při set_setting nové nastavení INI `[REPLAY] history` (en_REPLAY_HIST_SETTING). */
+    char error[128];          /* OUT: text chyby (anglicky), jinak "". */
+} st_DBGAPI_HISTORY_CONFIG_PARAM;
 
 
 /**
@@ -6087,6 +6282,7 @@ typedef struct st_DBGAPI_STATE_OBSERVE_PARAM
     uint32_t frame_ticks;                 /**< (OUT) Takty GDG od začátku snímku. */
     uint64_t ticks;                       /**< (OUT) Čas v taktech GDG od startu emulátoru (gdg_get_total_ticks(), nepřetéká, reset ho nenuluje). */
     uint32_t total_cycles;                /**< (OUT) T-stavy CPU (cpu->total_cycles, přetéká jako v jádře). */
+    uint64_t step;                        /**< (OUT) Číslo kroku (g_mzarch_main.step_count), adresa hranice pro krokování zpět. */
     uint8_t  hash_ok[DBGAPI_OBSERVE_HASH_PARTS];        /**< (OUT) 1 = hash části spočítán. */
     char     hash_hex[DBGAPI_OBSERVE_HASH_PARTS][65];   /**< (OUT) SHA-256 části, 64 hex znaků a nula. */
     st_DBGAPI_MEMORY_MAP_PARAM memory_map;              /**< (OUT) Jako DBGAPI_CMD_GET_MEMORY_MAP (want_memory_map). */

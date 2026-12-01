@@ -32,6 +32,7 @@
 #include <stddef.h>
 
 #include "hw-generic/gdg/gdgclk.h"
+#include "cmt_clock.h"
 #include "hw-generic/gdg/gdg.h"
 
 #include "cmtext.h"
@@ -64,6 +65,19 @@
         CMT_AUTOREWIND_DISABLED = 0, /**< po konci pásky zůstane otevřený poslední blok (výchozí) */
         CMT_AUTOREWIND_ENABLED = 1   /**< po konci pásky se otevře první blok se signálem */
     } en_CMT_AUTOREWIND;
+
+
+    /**
+     * @brief Pořadí souborů z adresáře pro --cmt <adresář> (st_CMT::dir_order, INI [CMT] dir_order).
+     *
+     * Platí jen pro soubory, které příkazová řádka bere z adresáře
+     * (cmt_cli_dir_files()); soubory vyjmenované uživatelem jdou na pásku
+     * v pořadí zadání.
+     */
+    typedef enum en_CMT_DIR_ORDER {
+        CMT_DIR_ORDER_NAME = 0, /**< podle jména, čísla jako čísla (hra2 před hra10); s podadresáři do hloubky (výchozí, INI "name") */
+        CMT_DIR_ORDER_TIME = 1  /**< podle času změny souboru vzestupně, všechny soubory dohromady (INI "time") */
+    } en_CMT_DIR_ORDER;
 
 
     /** @brief Výchozí doba ticha pro automatické ukončení záznamu v s (INI [CMT] rec_autostop_s); 0 = vypnuto. */
@@ -168,6 +182,14 @@
          *  Uživatelská volba, INI [CMT] echo (výchozí 0; cfg element ukazuje
          *  přímo sem); snapshot ji neukládá. */
         int echo;
+        /** Pořadí souborů z adresáře pro --cmt <adresář> (en_CMT_DIR_ORDER,
+         *  hodnota int kvůli vazbě prvku INI). Uživatelská volba, INI [CMT]
+         *  dir_order = name | time (výchozí name; cfg element ukazuje přímo
+         *  sem). Mění ji menu (UI vlákno, cmt_dir_order_set()) a MCP
+         *  settings_set (emu vlákno); čte ji emu vlákno při startu
+         *  (cmt_cli_apply()). Přepínač --cmt-order ji nemění (platí jen pro
+         *  běh). Snapshot ji neukládá. */
+        int dir_order;
     } st_CMT;
 
     extern st_CMT g_cmt;
@@ -199,13 +221,22 @@
  */
 #define cmt_on_frame_audio_event( ) { if ( g_cmt.echo || g_audio.cmt_echo ) cmt_echo_frame (); }
 
+    /**
+     * @brief Doba přehrávání (nahrávání) od začátku bloku v sekundách času pásky.
+     *
+     * Takty GDG převádí na sekundy podle krystalu (CMT_TICKS_PER_SEC,
+     * cmt_clock.h). Bez vedlejších efektů.
+     *
+     * @return 0 bez pásky a ve STOP; v pauze paused_time, jinak teď - start_time, obojí v sekundách.
+     * @pre Vlákno emulátoru (čte g_cmt a čas GDG).
+     */
     static inline double cmt_get_playtime ( void ) {
         if ( !CMT_TEST_FILLED ) return 0;
         if ( CMT_TEST_STOP ) return 0;
-        if ( CMT_TEST_PAUSED ) return g_cmt.paused_time * ( 1 / (double) GDGCLK_BASE );
+        if ( CMT_TEST_PAUSED ) return g_cmt.paused_time * ( 1 / (double) CMT_TICKS_PER_SEC );
         uint64_t now_ticks = gdg_get_total_ticks ( );
         uint64_t play_ticks = ( now_ticks - g_cmt.start_time );
-        double play_time = play_ticks * ( 1 / (double) GDGCLK_BASE );
+        double play_time = play_ticks * ( 1 / (double) CMT_TICKS_PER_SEC );
         return play_time;
     }
 
@@ -985,12 +1016,13 @@ extern "C" {
     int cmt_tape_get_block_pulses ( int block_id, st_MZTAPE_PULSES_LENGTH *pulses );
 
     /**
-     * @brief Pozice pásky: otevřený blok a takty GDGCLK_BASE od začátku jeho streamu.
+     * @brief Pozice pásky: otevřený blok a takty GDG od začátku jeho streamu.
      *
      * Pozice zahrnuje i ticho za blokem, které přidal player; nese ji
      * časová základna transportu (STOP: st_CMTEXT_BLOCK::start_gdgticks,
      * pauza: g_cmt.paused_time, PLAY: teď - g_cmt.start_time). Bez
-     * vedlejších efektů. Podrobně viz cmt.c.
+     * vedlejších efektů. Podrobně viz cmt.c. Takt GDG trvá
+     * 1 / CMT_TICKS_PER_SEC sekundy času pásky (krystal, cmt_clock.h).
      *
      * @param[out] block_id Číslo otevřeného bloku.
      * @param[out] ticks_in_block Pozice (nejvýš délka streamu bloku).
@@ -1001,7 +1033,7 @@ extern "C" {
     int cmt_tape_get_position ( int *block_id, uint64_t *ticks_in_block );
 
     /**
-     * @brief Nastaví pozici pásky (blok a takty GDGCLK_BASE od začátku jeho streamu).
+     * @brief Nastaví pozici pásky (blok a takty GDG od začátku jeho streamu).
      *
      * Jen ve STOP (platí pro příští PLAY) nebo v pauze (i po zastavení
      * pásky; platí pro pokračování). Jiný blok se otevře přímo (player se
@@ -1011,7 +1043,7 @@ extern "C" {
      * pozici ve STOP zruší (blok se převine na začátek).
      *
      * @param block_id Index bloku v souboru pásky.
-     * @param ticks_in_block Pozice v taktech GDGCLK_BASE.
+     * @param ticks_in_block Pozice v taktech GDG (CMT_TICKS_PER_SEC za sekundu).
      * @return EXIT_SUCCESS; EXIT_FAILURE bez pásky, u jiného rozšíření, při
      *         nahrávání, při PLAY bez pauzy, pro blok mimo rozsah, CONTROL
      *         nebo přeskakovaný (pak se nic nemění).
@@ -1131,6 +1163,15 @@ extern "C" {
      *       (cmt_echo_frame()).
      */
     void cmt_echo_set ( int echo );
+
+    /**
+     * @brief Nastaví pořadí souborů z adresáře pro --cmt <adresář> (g_cmt.dir_order, INI [CMT] dir_order).
+     * @param order CMT_DIR_ORDER_NAME nebo CMT_DIR_ORDER_TIME; jiná hodnota = CMT_DIR_ORDER_NAME.
+     * @note Jen zápis volby; smí ho volat UI vlákno (menu). Do INI se zapíše
+     *       při ukládání konfigurace (vazba prvku INI). Platí od příštího
+     *       startu s --cmt <adresář>.
+     */
+    void cmt_dir_order_set ( int order );
 
     /**
      * @brief Echo kazety na konci snímku: doručí hrany signálu pásky do zvukového logu.

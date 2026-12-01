@@ -94,6 +94,8 @@ documented separately in [Resources overview](resources-overview.md).
 | `emu_replay_seek` | yes (replaces the emulator state) | Jump the playback to a frame (back via a checkpoint or from the start, forward at MAX SPEED) |
 | `emu_replay_goto` | yes (replaces the emulator state) | Machine state at any moment of the playing replay (time, frame and tick, or a cputrack trace record), output like `emu_state_observe` |
 | `emu_replay_status` | no | Recording / playback status and the result of the last one |
+| `emu_step_back` | yes (replaces the emulator state) | Step back N steps while a replay plays: the exact inverse of `emu_step_into` |
+| `emu_history_info` | no | Where the machine is in the history for step back (step number, start of the history, availability) |
 | `emu_screenshot_save_to_file` | yes (creates / overwrites a file) | PNG of the screen to a file: area (full / canvas), scale (framebuffer / native dots / window 1-4), crop |
 | `emu_screenshot_series_start` | yes (creates files) | Frame series: a PNG of every changed emulated frame (area, scale, crop, only_changed, frames, max_files) |
 | `emu_screenshot_series_stop` | no | Stop the frame series, by default wait until all frames are written |
@@ -265,6 +267,23 @@ not, the tool fails with `MEM_WRITE region check failed`. For explicit
 fault injection (= writes into regions outside RAM) use
 `emu_mem_write_force`.
 
+## Numbers in arguments and results
+
+Integer arguments of all tools (and the integer fields in `values` of
+`emu_bp_create_with_init` and `emu_bp_update`) accept a JSON number as
+before, or a string: decimal `"63027"`, hex `"0xF633"`, `"F633h"`,
+`"0F633h"`, `"$F633"`, `"#F633"`, `"&HF633"`, binary `"0b1010"`,
+`"1010b"`, `"%1010"`, octal `"0o17"`, `"17q"`, `"17o"`. Text without a
+prefix or suffix is decimal (`"F633"` is an error). An invalid number is
+refused with a validation error that names it, and nothing is sent to
+the emulator. The conversion is done by `mcp_server.py`; the JSONL
+protocol of the emulator still takes numbers only.
+
+Results add `<key>_hex` in the form `0xF633` next to naturally hex
+numbers (addresses, PC, SP and registers, ports, values, masks, chip
+registers), in nested objects too; the decimal field stays. Details:
+`emulator://docs/numbers`.
+
 ## Error return convention
 
 On a backend failure every tool returns an object with an `error`
@@ -366,9 +385,19 @@ Optional deadline in emulated time, at most one of:
 - `deadline_ms` (int, 1..86400000) - stop after N ms of emulated time
 - `deadline_ticks` (int) - stop after N GDG clock ticks
 
-The deadline is deterministic (emulated time, not wall clock); `ms` and
-`ticks` stop at the first emulation event point at or after the
-deadline, less than one frame late. The stop has the reason
+The deadline is deterministic (emulated time, not wall clock).
+`frames` stops when the N-th frame boundary is reached: the instruction
+during which the frame ended completes and the emulator stops before the
+next one (like `emu_run` with `frames`). `ms` and `ticks` are checked only
+at the emulation event points (normally several per scan line) and stop at
+the first check at or after the deadline. A CPU that keeps waiting for
+VRAM can leave no such point until the end of the frame; the stop then
+comes only after the instruction during which that frame ended, which
+can be more than one frame late (measured on the MZ-1500 while waiting for
+a PCG plane: about 50 us beyond a whole frame, for example 719 or 723 GDG
+ticks depending on the starting phase; this is not a guaranteed maximum). For
+an exact point in time use `emu_run_until_tstate` with `target_ticks`. The
+stop has the reason
 `"deadline"`, the reply carries `deadline_ticks`. A deadline holds until
 the next pause and survives a machine reset during the run. Wait for
 the stop with `emu_wait_stop`.
@@ -417,11 +446,13 @@ If `frames` exceeds the limit, the tool returns an error.
 completed, not immediately after unpause. The emulator stops ITSELF
 deterministically exactly at the N-th frame boundary (emu-side
 frame-bounded stop), not via an asynchronous pause from the dispatch
-thread. Running the same number of frames from the same state is therefore
-bit-reproducible - important when tracing timing-sensitive programs. For
-PAL (= 50 Hz) `emu_run(frames=100)` blocks for ~2 s; for NTSC (= 60 Hz)
-~1.67 s. When a breakpoint or a pause stops the run earlier, the tool
-returns as soon as the emulator stops, and the stop is already in
+thread: the instruction during which the N-th frame ended completes and
+the emulator stops before the next one. Running the same number of
+frames from the same state is therefore bit-reproducible - important
+when tracing timing-sensitive programs. For PAL (= 50 Hz)
+`emu_run(frames=100)` blocks for ~2 s; for NTSC (= 60 Hz) ~1.67 s. When
+a breakpoint or a pause stops the run earlier, the tool returns as soon
+as the emulator stops, and the stop is already in
 `emu_get_stop_history`.
 
 Response contains:
@@ -596,8 +627,10 @@ Adds a breakpoint. By default an execution BP (= pause when PC =
 address), but it also supports typed (memory / I/O) BPs and a
 condition. Arguments:
 
-- `address` (int, 0..0xFFFF) - BP address (PC for exec; watched
-  address / port for typed)
+- `addr` (int, 0..0xFFFF) - BP address (PC for exec; watched
+  address / port for typed). MCP arguments are JSON numbers, so a hex
+  address must be converted to decimal (0xF633 = 63027); `addr_hex` in
+  the reply shows a wrong conversion at once (62515 is 0xF433, not 0xF633).
 - `type` (string, optional, default `"exec"`) - BP type: `"exec"`
   (execution), `"memr"` (memory read), `"memw"` (memory write),
   `"ior"` (I/O IN), `"iow"` (I/O OUT)
@@ -607,8 +640,15 @@ condition. Arguments:
 A plain exec BP without a condition takes the lightweight path. A typed
 BP or a BP with a condition is transparently created via
 `emu_bp_create_with_init` (= the single typed-breakpoint code path) -
-there is no need to call create manually. Returns the breakpoint handle
-(ID).
+there is no need to call create manually.
+
+Reply: `{"id", "addr", "addr_hex", "enabled", "conflict_id"}`. Only one
+enabled exec breakpoint can hold an address. A second one on the same
+address is still created, but disabled: the reply then has `enabled:
+false`, `conflict_id` (the breakpoint that holds the address) and
+`warning`. Typed breakpoints (memr/memw/ior/iow) do not share this limit.
+A typed BP or a BP with a condition returns the `emu_bp_create_with_init`
+reply.
 
 ### `emu_bp_list`
 
@@ -617,6 +657,7 @@ Returns the list of current breakpoints. Return:
 
 - `id` (int) - breakpoint handle
 - `addr` (int) - address
+- `addr_hex` (string) - `addr` as `0xF633`
 - `addr_end` (int) - upper bound of the address range (inclusive);
   used only when `addr_match_mode` is `RANGE`
 - `addr_match_mode` (string) - `SINGLE` (only `addr`), `RANGE`
@@ -711,8 +752,9 @@ permanent BP first). Arguments:
   at most one) - stop the run in emulated time when `addr` is not
   reached (reason `"deadline"`), see `emu_resume`
 
-The reply is `{"addr", "max_cycles", "running": true, "run_seq"}`
-(plus `deadline_ticks`); wait for the stop with `emu_wait_stop(run_seq)`.
+The reply is `{"addr", "addr_hex", "max_cycles", "running": true,
+"run_seq"}` (plus `deadline_ticks`); wait for the stop with
+`emu_wait_stop(run_seq)`.
 
 Requires paused state. On a running emulator the call returns the
 error `Emulator is running: run_until_addr needs a paused emulator ...`
@@ -1304,7 +1346,7 @@ Columns (always in this order, `columns` in the response):
 | `eventlog` | `seq`, `t`, `frame`, `pos`, `cat`, `sub`, `pc`, `text` |
 | `audio_psg_writes` | `seq`, `t`, `time_us`, `frame`, `psg`, `byte`, `ch`, `reg`, `value`, `hz`, `note` |
 | `audio_levels` | `seq`, `t`, `time_us`, `frame`, `channel`, `level` |
-| `audio_frames` | `seq`, `t`, `time_us`, `len_ticks`, `edges`, `on_pct`, `rms_level`, `max_level`, `ref_rms`, `ref_peak`, `sdl_rms`, `sdl_peak`, `sdl_blocks` |
+| `audio_frames` | `seq`, `t`, `time_us`, `len_ticks`, `edges`, `on_pct`, `rms_level`, `max_level`, `ref_rms`, `ref_peak`, `sdl_rms`, `sdl_peak`, `sdl_blocks` (default); on request `ref_first`, `sdl_first` |
 | `ramlog` | `seq`, `t`, `frame`, `pc`, `sym`, `addr`, `space`, `offset`, `plane`, `old`, `new`, `src`, `flags`, `count`, `tin` |
 | `bplog` | `seq`, `t`, `frame`, `insn_pc`, `sym`, `pc`, `bp`, `name`, `kind`, `text`, `flags` |
 
@@ -1317,10 +1359,15 @@ registers, otherwise the call fails. A `sync` row (`asm` `SYNC start`,
 `SYNC pc_range`, `SYNC write`) carries the CPU state at the start of the
 recording, on return into the PC range record filter and after a change
 outside an instruction; it takes no time.
-`audio_*`: `t` absolute, `time_us` since the capture start; `hz` / `note`
-only for a new tone divider; the `audio_frames` arrays follow the
-`channels` of `emu_audio_capture_status`, `ref_*` / `sdl_*` are [L, R]
-int16 (null when not captured).
+`audio_*`: `t` absolute, `time_us` since the capture start in real time
+following the crystal; `hz` / `note` (also following the crystal) only for a
+new tone divider; the `audio_frames` arrays follow the
+`channels` of `emu_audio_capture_status`, `ref_rms`, `ref_peak`, `sdl_rms`,
+`sdl_peak` are [L, R] int16 (null when not captured); `ref_first` /
+`sdl_first` is the index of the first sample of the frame in the reference /
+output path PCM (= `from_sample` of an `emu_audio_capture_pcm` window by
+frames; null without that stream); both columns only on request in
+`columns` (the default row has 13 columns as in the released version).
 
 The response carries `segment`, `first_seq`, `next_seq`, `live`,
 `truncated`, `lost`, `gap` (Event Viewer ring: `{from_seq, to_seq}`
@@ -1537,14 +1584,17 @@ compares the hashes and stops at the first frame that differs.
 Arguments: `path` (string, required), `hash_interval` (int 1..100000,
 default 50 frames), `description` (string, optional),
 `checkpoint_interval` (int 0..100000 frames, 0 = no checkpoints, default
-from the `[REPLAY]` INI section: 250), `checkpoint_count` (int 1..1000,
-default from the INI: 60). If the emulation runs, it pauses at the next
+from the `[REPLAY]` INI section: 50), `checkpoint_count` (int 1..1000,
+default from the INI: 60), `checkpoint_budget_mb` (int 1..4096, default
+from the INI: 64). If the emulation runs, it pauses at the next
 frame boundary, the recording starts and the emulation runs on; if it is
 paused, it stays paused.
 
-Every `checkpoint_interval` frames a checkpoint (a snapshot in memory,
-tens of kB) is kept, the last `checkpoint_count` of them; see
-`emu_replay_rewind`.
+Every `checkpoint_interval` frames a checkpoint (the machine state in
+memory; unchanged parts of memory are shared with the previous one) is
+kept. Above `checkpoint_count` of them or `checkpoint_budget_mb`, older
+ones are thinned out (the 16 newest stay one interval apart, the first
+stays); see `emu_replay_rewind`.
 
 While recording, keyboard input from the GUI is taken at the next frame
 boundary. Debugger writes (`emu_mem_write`, `emu_mem_write_force`,
@@ -1588,9 +1638,9 @@ or an error (`no recording is running`, write error).
 ### `emu_replay_play` (sensitive - replaces the emulator state)
 
 Arguments: `path` (string, required), `pause_after_load` (bool, default
-false), `checkpoint_interval` and `checkpoint_count` (as for
-`emu_replay_record_start`; checkpoints of the playback make a seek back
-fast). Loads the start snapshot and plays the recorded inputs back;
+false), `checkpoint_interval`, `checkpoint_count` and
+`checkpoint_budget_mb` (as for `emu_replay_record_start`; checkpoints of
+the playback make a seek back and a step back fast). Loads the start snapshot and plays the recorded inputs back;
 `pause_after_load: true` stays paused after the load (set breakpoints,
 then `emu_resume`). Live input (GUI keyboard, virtual keyboard, MCP
 keys) is ignored. The end pauses the emulation with reason `replay_end`
@@ -1687,10 +1737,123 @@ record with the reached state.
 Response: `{"done", "reached", "stopped_by", "target_t", "t", "exact",
 "after_int_ack", "seek_from": "checkpoint" | "restart" | "none",
 "seek_from_frame", "checkpoint_saved", "replay_frame", "run_seq",
-"observe": {...}, "trace_check": {"match", "mismatch"}}`. Errors: no
-playback (`goto works only during playback`), a time before the start or
+"observe": {...}, "trace_check": {"match", "mismatch"}}`. Errors: neither
+playback nor step-back history (`goto works only during playback or on the step-back history`), a time before the start or
 after the end of the replay, a record outside the current trace segment,
-a segment without time (PC filter).
+a segment without time (PC filter). On the step-back history (no
+playback) only `t` between `begin_t` and `end_t` of `emu_history_info`;
+see `emulator://docs/time_travel`.
+
+### `emu_step_back` (sensitive - replaces the emulator state)
+
+Step back while debugging (the background history) or while a replay
+plays: undo the last `count` steps (1..1000000,
+default 1). A step is what `emu_step_into` does (one instruction, one
+iteration of a block instruction, 4 T in HALT, with an interrupt accepted
+right after it); N steps forward and N back end in the same state. The
+emulator loads the nearest checkpoint before the target and replays to it
+at MAX SPEED with user breakpoints suppressed (pause reason `step_back`).
+Needs a paused emulator. `mode`: `into` (default), `over` (the mirror of `emu_step_over`: after a
+return onto the call, after a DJNZ or block instruction onto the first
+execution of the run, otherwise one step back) or `out` (onto the call of
+the current routine); `over` and `out` search at most `max_frames` frames
+of history (default 500), then `fallback_step` (over) or `tt_timeout` (out,
+the machine stays). More flags `over_call`, `skipped_interrupt`, `series`,
+`plain_step`, `fallback_step`; `cost` also `passes` and `frames_scanned`. `timeout_ms` (1..20000,
+default 5000): when the landing does not come in time, `done: false`,
+then `emu_wait_stop`.
+
+Answer: `stop_reason` (`step_back`, `history_begin` = the start of the
+history or no history, `interrupted`, `diverged`), `history_reason`
+(`disabled`, `freeze`, `plotter`, `waiting`, `mzr`, `no_history`,
+`deviated`, `start`), `moved`, `steps_done`, `flags`
+(`int_ack`), `cost` (`replayed_steps`, `elapsed_ms`, `short_checkpoint` =
+a short checkpoint near the target was kept on the way, further steps back
+are fast), `position` (`step`, `t`, `frame`, `frame_ticks`),
+`pc`, `history`. Recipes: `emulator://docs/time_travel`.
+
+### `emu_run_back_to`
+
+Run Back to Cursor: lands on the last boundary with PC == `addr` before
+the current point (background history or a playing replay). `addr`
+(required), `max_frames` (search limit in frames of history,
+1..100000, default 500), `timeout_ms`. When the address is not found
+within the limit, the machine stays (`tt_timeout`, at the start of the
+history `history_begin`). Answer like `emu_step_back` (`mode` `to_addr`).
+
+### `emu_reverse_continue`
+
+Runs back to the last hit of an enabled breakpoint before the current
+point (background history or a playing replay). Breakpoints are evaluated
+silently (no actions, no change of `hits`, `skip_count`, `hit_count`,
+edges and variables; `skip_count` and `hit_count` do not apply; HW_EVENT
+and IRQ_SIG are ignored), a hit at the current point does not count.
+`max_frames` (default 3000), `timeout_ms`. Answer like `emu_step_back`
+(`mode` `reverse`) plus `reverse`, `found`, `hit` (`bp_id`, `type`,
+`addr`, `pc`, `value_before`, `value_after`, `step`, `t`, `frame`),
+`complete`, `searched`; `stop_reason` `breakpoint`, without a hit
+`tt_timeout` (the machine stays) or `history_begin` (the machine at the
+start of the history).
+
+### `emu_last_write`
+
+Who wrote to `addr` .. `addr + len - 1` last and when (CPU writes by CPU
+address). Without `seek` the machine state does not change: the answer
+comes from the RAM write log (`source` `ramlog`, when it runs, dropped
+nothing and its filter covers the range), otherwise from a search of the
+history with a return (`source` `scan`). `only_changes`, `before_step`,
+`seek` (land before the writing instruction), `source` (`auto`, `scan`),
+`max_frames` (default 3000), `timeout_ms`. Answer `found`, `hit` (`addr`,
+`pc`, `value_before`, `value_after`, `step` only from a search, `t`,
+`frame`), `source`, `complete`, `searched` and the fields of
+`emu_step_back`.
+
+### `emu_history_bookmark`
+
+Bookmarks of positions on the history: `action` `set` (names the current
+position, the same name replaces the old one), `list`, `delete`, `goto`
+(lands on the step of the bookmark, also forward in the past and across
+soft boundaries; answer like `emu_step_back`, `mode` `goto`); `name` 1 to
+31 characters. A bookmark keeps only the step and the axis: a cut that
+drops the axis makes it invalid (`valid` false). Answer `bookmarks`
+(`name`, `step`, `t`, `valid`), `back_depth`.
+
+### `emu_history_back`
+
+Back to the position before the last command that moved the machine in
+time (a step back, a backward search, `emu_reverse_continue`,
+`emu_last_write` with `seek`, bookmark `goto`; a stack of up to 32
+positions, invalid ones are skipped). Answer like `emu_step_back` (`mode`
+`back`); an empty stack gives `stop_reason` `no_previous`.
+
+### `emu_history_info`
+
+Where the machine is in the history that `emu_step_back` uses:
+`position` (step number `step`, time `t`, `frame`, `frame_ticks`), `pc`,
+`history` (`source` `mzr_play`, `history` or `none`, `available`,
+`reason`, `begin_step`, `begin_t`, `frame`, `end_frame`, `checkpoints`,
+`busy`; for the background history `setting`, `mcp_enabled`, `active`,
+`past`, `at_end`, `begin_reason` = why it started (`start` or the reason
+of a cut), `end_step`, `end_t`, `end_frame_history`, `off_reason`,
+`interval`, `bytes`, `budget_bytes`, `short`, `events`, `cuts`,
+`crossings`, `axis_index`, `axes` = the chain of axes split by writes in a
+pause, each with `begin_step`, `end_step`, `begin_reason`,
+`boundary_after`, `current`). Cuts, soft boundaries and the past:
+`emulator://docs/time_travel`.
+
+### `emu_history_config`
+
+The background step-back history: `enabled` (true = runs also without an
+active debugger for this MCP client, false = only as INI `[REPLAY]
+history` says), `budget_mb` (1..4096), `interval` (1..100000 frames),
+`truncate_here` (true = take control in the past: the history after this
+point is dropped and it goes on live; only in pause). Answer as
+`emu_history_info`; an error changes nothing.
+
+Commands that change the machine state are refused in the past of the
+history (after a step back) unless they carry `on_history_change:
+"truncate"` (tools with `expected_state_rev` take this parameter too);
+with it they run and the history after this point is dropped.
 
 ### `emu_replay_status`
 
@@ -1701,7 +1864,11 @@ No arguments. Returns `{"mode": "off" | "recording" | "playing",
 "outcome_frame", "outcome_message", "desync_parts": [...],
 "rerecord_count", "seeking", "seek_target", "goto_active",
 "goto_target_t", "checkpoints": {"interval", "capacity", "count",
-"first_frame", "last_frame", "bytes"}}`. The
+"short", "first_frame", "last_frame", "bytes", "budget_bytes"}}`.
+`bytes` is the memory of all checkpoints (shared parts counted once),
+`budget_bytes` its limit (0 = none), `short` the number of short
+checkpoints of a step back (inside a frame, not used by seek and
+rewind). The
 `outcome*` members describe the last finished recording or playback;
 `first_frame` and `last_frame` are present only with `count` > 0.
 
@@ -2076,12 +2243,12 @@ and on the command line (`--audio-capture`), see
 | `psg_writes.csv` | `ticks,time_us,frame,psg,byte,channel,reg,value` - every write to the PSG, decoded |
 | `reference.wav` | the sound rendered exactly in emulated time (the renderer of the video recording) |
 | `sdl.wav` | the sound produced by the emulator's audio output path - what the user hears |
-| `capture.json` | platform, `gdg_clk_hz`, `frames_per_sec`, channel names, counts, stop reason, absolute times `origin_ticks`, `end_ticks`, `last_event_ticks` and the platform clocks `clocks` (written at the end, see audio-capture.md) |
+| `capture.json` | platform, `gdg_clk_hz`, `frames_per_sec` (nominal), `real_clk_hz`, `frames_per_sec_real` (crystal), channel names, counts, stop reason, absolute times `origin_ticks`, `end_ticks`, `last_event_ticks` and the platform clocks `clocks` (written at the end, see audio-capture.md) |
 
-- `ticks` are GDG clock ticks since the start of the capture
-  (`gdg_clk_hz` in capture.json), `time_us` the same in microseconds,
-  `frame` the audio frame (= video frame, 20 ms PAL / 16.7 ms NTSC)
-  since the start.
+- `ticks` are GDG clock ticks since the start of the capture, `time_us`
+  the same in real microseconds (divided by `real_clk_hz` in capture.json),
+  `frame` the audio frame (= video frame, 19.985 ms PAL / 16.688 ms NTSC,
+  881.36 / 735.95 WAV samples) since the start.
 - Channels: `ctc0` (the speaker driven by CTC0 and the PIO, level 0 or
   15; 31 while CTC0 runs in mode 3 with divider 2 and PC0 = 1),
   `psg0_0`..`psg0_3` and, on the MZ-1500 or an MZ-800 with the second
@@ -2162,7 +2329,9 @@ Summary of the capture memory, a few kB of text. Arguments (optional):
 200), `lag_frames` (-1 = search the delay of the audio output), and
 `max_lag_frames` (default 8). Returns:
 
-- `frames` [from, to], `frames_available`, `fps`, `platform`, `stereo`;
+- `frames` [from, to], `frames_available`, `fps` (nominal), `fps_real`
+  and `real_clk_hz` (crystal; the Hz, us and seconds of the summary follow
+  it), `platform`, `stereo`;
 - `sound_spans` / `silent_spans` ([[from, to]], at most 50 each,
   `*_total` = all) - silent = reference RMS below `silence_rms`;
 - `channels` - per channel `active_frames`, `edges`, `max_level`,
@@ -2174,11 +2343,84 @@ Summary of the capture memory, a few kB of text. Arguments (optional):
 - `ctc0` - the speaker: `edges`, `edge_interval_hist_us` [[bucket_from_us,
   count]], `likely` (`tone`, `pcm`, `irregular`, `silent`) - a heuristic
   estimate, the rule is in `likely_rule`;
-- `ref_vs_sdl` (needs `pcm` with `reference` and `sdl`) - `lag_samples`,
-  `lag_frames`, `lag_ambiguous` (only a steady tone in the compared part,
-  the delay cannot be determined), `diff_rms`, `diff_max` (-1..1, mono),
-  `reference_rms`, `worst_frames` [[frame, diff_rms]],
-  `sdl_missing_blocks`; at most 2 s are compared.
+- `ref_vs_sdl` (needs `pcm` with `reference` and `sdl`) - `status` (`ok`,
+  `no_overlap` or `not_comparable`; without numbers the object always has
+  `error` and `reason`, as the released version, which had no `status`;
+  with `not_comparable` a
+  frame of the range or a frame before it ran at a custom speed - its
+  length or start differs from the nominal one by more than 1/1000 of a
+  frame - the reference holds the emulated time of each frame and the
+  audio output one block, so one window would compare different moments;
+  instead of the numbers it has `error`, `reason`, `frames_off_nominal`,
+  `nominal_frame_ticks`, `sdl_minus_ref_samples`; the same length rule
+  applies to the frames after the window that the fixed `lag_frames`
+  reaches or that the delay search can reach (the whole `max_lag_frames`
+  range, not only the delay it finds): a frame at a custom speed there
+  gives `not_comparable` with the same `error`, a `reason`,
+  `frames_off_nominal` (frames of that reach off the nominal length),
+  `first_off_nominal_frame`, `nominal_frame_ticks`,
+  `sdl_minus_ref_samples` and `sdl_missing_blocks`, no numbers and no
+  `window`; a smaller `max_lag_frames` or a fixed `lag_frames` whose reach
+  ends before `first_off_nominal_frame` can be compared, a speed change
+  after the reach does not affect the answer; output samples after the
+  last stored frame (the open frame of a live capture, the rest after
+  stop) have no frame length yet and this check does not cover them; the
+  second cause of
+  `not_comparable`: audio output blocks are missing in the compared part
+  or in the part after it the fixed or searched delay reaches - the audio
+  device skips them in MAX SPEED, headless it does not - and from that
+  frame on the output is shifted against the reference; instead of the
+  numbers `error`, `reason`, `sdl_shift_frame` (first frame with a changed
+  shift), `sdl_empty_frames`, `sdl_minus_ref_samples`, no `window`; blocks
+  missing later do not affect an earlier part, a continuous part after the
+  gap is compared with the output from the real start of its first frame;
+  in the released version such a window gave `ok` with output samples of
+  another frame), `window` [from, to) =
+  the sample window of the chosen frames in reference indexes from the
+  stored frame boundaries, the same as `frame_range.samples_requested` of
+  `emu_audio_capture_pcm` with `frame_from` (windows of adjacent ranges
+  join; not present with `not_comparable`), with `ok`
+  `lag_samples` (a searched delay is an ESTIMATE: `lag_ambiguous` false
+  only means the search found no equally good rival, not a proof of the
+  best alignment; decide about a regression with a fixed `lag_frames`;
+  parts up to 2048 pairs with the default range are searched exactly over
+  every delay, longer ones by the envelope, where an alignment off the
+  coarse grid can be missed), `lag_frames`, `lag_ambiguous` (the data do not determine
+  the delay, `lag_samples` is only the first of equally good ones: only a
+  steady tone, silence or a constant level in the compared part, also in
+  a short part, or another delay fits as well within a tolerance, e.g. a
+  tone in a part below 256 samples at every period or two exact copies
+  close to each other, or a short part the alignment does not explain;
+  only delays with at least half of the largest overlap are tried; a
+  heuristic of the emulator, it changes only the flag, not the delay or
+  the numbers; rules and limits in `emulator://docs/audio_capture_read`),
+  `from_sample` and
+  `compared_samples` (first compared reference index and number of
+  pairs), `sdl_from_sample` (first compared index of the audio output),
+  `diff_rms`, `diff_max` (-1..1, mono), `reference_rms`,
+  `worst_frames` [[frame, diff_rms]] (at most 5 frames with the largest
+  difference, pairs as in the released version; every frame is rated on
+  the part of it that was compared, also when it starts before
+  `from_sample`), `worst_frames_detail` (the same frames in the same order
+  as objects `{frame, diff_rms, compared_samples}`, `compared_samples` =
+  the number of compared pairs of the frame, fewer than the frame length
+  for a partly compared frame), `sdl_missing_blocks`; at most 2 s are
+  compared. Only pairs (reference sample i, output sample i + delay) that
+  both PCM memories still hold inside the window are compared; with a
+  fixed `lag_frames` at that delay, with the delay search from the first
+  index held in both streams (delay 0). When one stream no longer holds
+  the samples of the window (the PCM memory overwrote them) the result is
+  `no_overlap` with `reason` naming it, never a number from samples
+  outside the window. At the oldest end of the PCM memory the reference
+  may still hold the end of a window while the output holds only later
+  indexes (the sound of the same moment is there only after the delay):
+  the search then has no common start, the result is `no_overlap` with its
+  own `reason` ("no start for the delay search"), `fixed_lag_min_samples`
+  (smallest delay with at least one pair) and `fixed_lag_min_frames`
+  (smallest fixed `lag_frames` 1-60 with pairs, otherwise null; only this
+  value is promised to work, a larger one may run past the held output). The
+  delay is deliberately not estimated there (the held part is shorter
+  than the output delay); compare it with a fixed `lag_frames`.
 
 ### `emu_audio_capture_pcm`
 
@@ -2192,7 +2434,71 @@ averages (an analysis preview); `rate` 44100 with `stereo` returns the
 samples of reference.wav / sdl.wav byte for byte. Returns `source`,
 `segment`, `live`, `rate`, `channels`, `from_sample`, `samples`,
 `frames_out`, `next_sample` (continue there), `end_of_data`, `truncated`,
-`available` [first, next], `gap`, `encoding`, `data_b64`.
+`available` [first, next], `gap` (only for a non-empty request),
+`frame_range` (for a window by frames, otherwise null), `encoding`,
+`data_b64`.
+
+A window by frames (`frame_from`, `frames`) starts at the first sample of
+frame `frame_from` and ends before the first sample of frame `frame_from +
+frames` in the chosen stream, so the sample ranges of windows frame by
+frame join without a gap (`from_sample` of the next = `next_sample` of the
+previous). The capture keeps the boundaries in an index for as long as
+the PCM memory holds the sound of the frame (independent of the frame
+summary memory, at any speed and after a speed change), so a frame read
+after its summary was dropped returns the same samples. A window covers
+closed frames only; what it cannot cover is reported in `frame_range`:
+`requested` [from, to), `returned` [from, to), `closed_frames` (number of
+closed frames = number of the frame still open), `held_from` (oldest frame
+with a held boundary), `status` (`complete`, `partial`, `empty`) and
+`reasons` (`start_after_last_closed_frame` - the window starts at the open
+frame or after the end of the capture, it is empty and `from_sample` is the
+end of the closed frames, further PCM such as an audio output block after
+the last frame is read with `sample_from`; `end_after_last_closed_frame` -
+the end is cut at the last closed frame, so frames N-1 and N together give
+the same as N-1 alone; `start_boundary_not_held` - the start boundary is no
+longer held, the memory dropped the sound of those frames, the window
+starts at `held_from`; `no_closed_frames`). `status` and `reasons`
+describe the frame boundaries only. The PCM memory may overwrite the
+sound of a frame while its boundaries are still held (the index is shared
+by both streams). The sample window of a frame window is fixed: only the
+samples of the window the PCM memory still holds are returned, never
+samples of the next frame. `frame_range` reports it separately:
+`samples_requested` [from, to) = the sample window of the returned frames
+(with `samples` from the start of the first of them; like the end of
+`requested` its end is capped at INT64_MAX, so even `samples` = INT64_MAX
+gives no negative number; all parameters are integers up to INT64_MAX),
+`samples_held`
+[from, to) = the part held when it was copied, `audio_status` (`complete`
+whole window, `partial` part overwritten or not captured yet, `lost` no
+sample - the answer has 0 samples and `from_sample` = `next_sample` = end
+of the window for overwritten sound and start of the window for sound not
+captured yet, `none` empty window) and `audio_reasons`
+(`pcm_overwritten`, `pcm_not_captured`). `gap` [from, to) are the
+overwritten samples inside the requested window only. The `max_bytes`
+limit applies to the kept part (`truncated`); continue with `sample_from`
+= `next_sample` and `samples` up to the end of the window. While the
+capture runs the intersection is taken together with the copy (one lock),
+`available` in the same answer is the held range at that moment. Reading
+with `sample_from` (a cursor) is unchanged: it skips an overwritten start
+and returns `samples` samples from the oldest held one (`gap` = the
+skipped part). Neither an estimate nor sound from another time is
+returned; `samples` adds nothing to an empty window.
+The index takes 16 B per frame: 48 KB with the default 60 s of PCM on PAL,
+growing as needed (at most about 5.3 MB at 1 % speed). With `rate` 44100
+and `stereo` the joined data equal one window over the same frames byte for
+byte. With another `rate` each window is resampled on its own (the number of
+output samples is rounded per window and the averaging starts at the window
+start), so the joined data may differ from one window in length and values
+(12 one-frame windows at 11025 Hz mono on the MZ-800: 2640 instead of 2644
+values, 2420 of them differ, at square wave edges by up to 57 % of the
+peak); use one window for a continuous resampled stretch. A capture frame
+is one synchronisation event of the emulation: a picture frame at 100 %,
+at a custom speed a stretch of speed times a frame. The reference has the
+samples of its emulated time for it (about 441 at 50 % and 1763 at 200 %
+on PAL), the output path one block of 881 or 882 samples (NTSC 735 or
+736) at any speed; without an audio device it is the block of the
+previous frame. A window with `sample_from` and no `samples` is `frames`
+frames long after the crystal (881.36 or 735.95 samples per frame).
 
 ## Media tools
 
@@ -2203,7 +2509,7 @@ Unified access to media operations across 11 supported slots:
 | `cmt` | CMT cassette (.tmz, .tzx, .mzf, .m12, .mzt, .tap, .wav, .wave) |
 | `fdc0_fd0` .. `fdc0_fd3` | WD279x FDC0 (standard, ports 0xD8-0xDF) drives 0..3 (.dsk) |
 | `fdc1_fd0` .. `fdc1_fd3` | WD279x FDC1 (secondary, ports 0x58-0x5F) drives 0..3 (.dsk) |
-| `qd` | Quick Disk (.qd) |
+| `qd` | MZ-1F11 Quick Disk (.mzq; .qdf read only) |
 | `ide8` | IDE8 master HDD (.img) |
 
 A slot is unavailable if the arch build does not include the
@@ -2344,7 +2650,7 @@ auto-eject happens (= equivalent of eject + insert in one step).
 ```
 emu_media_insert(slot="fdc0_fd0", path="/disks/cpm.dsk")
 emu_media_insert(slot="fdc1_fd0", path="/disks/data.dsk")
-emu_media_insert(slot="cmt", bytes_b64="...", ro=True)
+emu_media_insert(slot="cmt", path="/tapes/game.mzf")
 emu_media_insert(slot="qd", path="/disks/game.mzq", ro=True)
 ```
 
@@ -2353,6 +2659,44 @@ Returns `{"ok": true, "slot": "fdc0_fd0", "result_code": 0}`.
 An insertion over MCP is not written to the history of recently inserted
 media (Recent media in the overlay menu, INI section `[RECENT_MEDIA]`);
 the same holds for `emu_cmt_open`.
+
+An image inserted with `path` is remembered in the configuration the
+same way as a choice in the GUI: the floppy image
+(`[FDC] wd279x_fdd<n>_dskpath`, `[FDC1] fdc1_fdd<n>_dskpath`), the Quick
+Disk image (`[QDISK] mz1f11_std_filepath`, with `mz1f11_type = STANDARD`
+and `mz1f11_write_protected` from `ro`) and the IDE8 image
+(`[IDE8] hdd0_filepath`, `hdd0_connected = 1`). The INI file is written
+when the emulator exits (not at the moment of the insertion, and not at
+all with `--no-save-ini`); the next start inserts the image again. The
+tape is not stored in the INI file, so the next start has no tape. With a
+connected Unicard (the default) every start switches the Quick Disk to
+the Unicard boot loader (on purpose, as when Unicard is connected in the
+menu): the image from the INI file is not inserted, but its path stays
+in the INI file. Switching the Quick Disk to MZ-1F11 (menu,
+`emu_periph_attach(kind="qd", options={"type": "mz1f11"})`, or
+disconnecting Unicard in the menu) inserts the image from the INI file,
+the same as a start with Unicard disconnected (`[UNICARD] connected = 0`);
+with no image path in the INI file the drive stays empty. Switching back
+to the Unicard boot loader keeps `mz1f11_std_filepath`.
+
+An image inserted with `bytes_b64` is decoded into a temporary file
+(`mcp-media-XXXXXX` in the temporary directory) and does not change the
+configuration: the INI file keeps the image path it had before the
+insertion (for the Quick Disk also `mz1f11_write_protected`; `ro`
+applies to the inserted image only), so the next start inserts the image
+from the INI file (the Quick Disk with a connected Unicard: see above).
+The drive is switched to MZ-1F11 the same way as with
+`path` (the INI file then has `mz1f11_type = STANDARD`), but the image
+path in the INI file stays. A failed floppy insertion with
+`bytes_b64` leaves the INI path in place (with `path` it clears it).
+The temporary file of a floppy or Quick Disk image is deleted right
+after the insertion (the image is held in memory in the default storage
+mode `cached`); the IDE8 disk keeps its file open and the emulator
+deletes the temporary file when the image is ejected, when another image
+is inserted and when the emulator exits. A temporary file left behind
+when the emulator crashed or was killed is deleted at a later start of
+the MCP pipe mode or of the MCP TCP server, once it is older than one
+day. An image inserted with `path` is never deleted.
 
 Slots `fdc0_fd*` and `fdc1_fd*`: when the same image file is already
 inserted in another floppy drive, the image is inserted
@@ -2368,7 +2712,12 @@ first, so a file that cannot be opened (missing, damaged, unsupported)
 returns an error and leaves the inserted tape, its unsaved changes and a
 running recording untouched. The response has `warning` with "Unsaved
 tape changes were discarded" when the previous tape had unsaved changes
-or a recording was running, and the tape open warnings.
+or a recording was running, and the tape open warnings. Slot `cmt` takes
+only `path`: the tape format is recognized by the file name extension,
+so `bytes_b64` returns the error "bytes_b64 is not supported for the cmt
+slot ..." and the inserted tape does not change. An MZF program given as
+`bytes_b64` can be loaded with `emu_media_load_mzf` or started with
+`emu_media_run_mzf`.
 
 Slot `qd` mounts an MZ-1F11 Quick Disk image (`.mzq`). The file must
 exist (the Quick Disk dialog in the GUI creates a new blank image).
@@ -2377,7 +2726,10 @@ boot loader), it is switched the same way as the MZ-1F11 menu choice,
 which disconnects the Unicard boot loader from the QD; the response
 reports this with `"switched_to_mz1f11": true`. `ro` sets write
 protection the same way as the menu toggle (the choice is saved to
-the configuration).
+the configuration). The slot also accepts a QDF image (`.qdf`,
+recognized by the header `-QD format-`): it is always inserted write
+protected whatever `ro` says and the file is never written (see the
+Quick Disk documentation, section QDF images).
 
 ### `emu_media_eject`
 
@@ -2389,7 +2741,11 @@ emu_media_eject(slot="fdc0_fd0")
 
 Returns `{"ok": true, "slot": "fdc0_fd0"}`. Slot `cmt` works like
 `emu_cmt_eject`: `warning` "Unsaved tape changes were discarded" when the
-tape had unsaved changes or a recording was running.
+tape had unsaved changes or a recording was running. Slot `qd` with an
+MZ-1F11 image clears the image path in the INI file
+(`mz1f11_std_filepath`, like Unmount in the menu); with the Unicard boot loader in the drive it ejects the boot
+loader only and the MZ-1F11 image path stays (a later switch to MZ-1F11
+inserts that image).
 
 ### `emu_media_state`
 
@@ -2405,7 +2761,7 @@ Returns:
 {
   "count": 11,
   "slots": [
-    {"slot": "cmt",      "inserted": true,  "path": "/cassettes/sapo-p.mzf", "ro": false},
+    {"slot": "cmt",      "inserted": true,  "path": "sapo-p.mzf", "ro": false},
     {"slot": "fdc0_fd0", "inserted": false, "path": "", "ro": false},
     {"slot": "fdc0_fd1", "inserted": false, "path": "", "ro": false},
     {"slot": "fdc0_fd2", "inserted": false, "path": "", "ro": false},
@@ -2419,6 +2775,15 @@ Returns:
   ]
 }
 ```
+
+`path` is what the emulator holds for the inserted medium, per slot:
+
+| Slot | `path` |
+|------|--------|
+| `cmt` | Only the file name without the directory (`sapo-p.mzf`), as the cassette window shows it: the name of the file the tape was opened from or last saved to (`emu_cmt_save`). `""` without a tape and for a tape without a file (`emu_cmt_new_tape`). Keep the full path you passed to `emu_media_insert` / `emu_cmt_open` if you need it. |
+| `fdc0_fd*`, `fdc1_fd*` | The image path as it was given (`emu_media_insert`, the menu, the INI value at startup). `""` with an empty drive. |
+| `qd` | The path of the opened image; with the Unicard boot loader the path of the loader image (`unicard/mzfloader.mzq` in the Unicard SD card directory, by default `SD-mz800`). `""` without a medium. |
+| `ide8` | The path of the opened image as it was given (a relative INI value such as the default `hdd0-mz800.img` stays relative; the emulator opens it in the configuration directory). Without an image the INI value `hdd0_filepath` with `inserted: false`. |
 
 `ro` is the effective write protection of the inserted medium (user
 choice, a file without write permission, the Unicard boot loader in the
@@ -2470,6 +2835,11 @@ Whitelist:
   is saved to the INI file on exit, i.e. it stays the user's setting;
   while an input replay is played the write succeeds but holds only until
   the playback ends, then the value from before the playback is back)
+- `CMT/dir_order` (keyword `name` or `time`; the order of the files the
+  command line option `--cmt <directory>` takes from a directory: by name
+  with numbers as numbers, or by modification time; applies from the next
+  start, `--cmt-order` overrides it for one start; another value is
+  refused with `Invalid value (expected name or time)`)
 - `CMT/run_mzf_device` (text; the device code in register BC when an MZF
   is started directly by `emu_media_run_mzf` or `--run-mzf`: `cmt`,
   `fd`, `qd`, `rd`, `sram` in any case, stored in lower case, or a number
@@ -2515,8 +2885,10 @@ emu_settings_get(key="QDISK/mz1f11_type")
 
 `value` is the configured value: loaded at startup or written with
 `emu_settings_set`. Changes made in the menu or by other tools (e.g.
-`emu_periph_attach`, `emu_media_insert`) reach it only when the INI file
-is saved. `live` is the value the emulator is working with right now;
+`emu_periph_attach`, `emu_media_insert`) mostly reach it only when the
+INI file is saved; the floppy and Quick Disk image paths after
+`emu_media_insert` with `path` appear in it at once (with `bytes_b64`
+they do not change). `live` is the value the emulator is working with right now;
 it is present only for keys bound directly to a numeric variable
 (device connections and types, display settings), otherwise it is
 missing.
@@ -2841,7 +3213,7 @@ The reply carries
 `emu_frames` (emulated frames that actually elapsed), `complete` and
 `interrupted` (`true` = cut short by a breakpoint, a pause or a reset;
 the held key was released). At normal speed a sequence takes real time
-(50 frames = 1 s).
+(50 frames = 0.999 s, frames follow the crystal).
 
 All HID tools carry a **WARNING** token in their description - user
 simulation can trigger unintended behavior (= RUN+RETURN, BASIC
@@ -2961,7 +3333,7 @@ position). The same `(col, bit)` appears under multiple names.
 
 **What Claude does:**
 
-1. `emu_bp_add(address=0x0000)` -> add BP
+1. `emu_bp_add(addr=0)` -> add BP
 2. `emu_reset` -> reset
 3. `emu_run(frames=10)` -> emu runs until BP hit or 10 frames done
 4. `emu_status` -> report whether we hit the BP or completed the
@@ -3007,8 +3379,13 @@ Args:
   every address change); `auto_name: true` brings it back. The same
   applies to `emu_bp_update`.
 
-Returns: JSON `{"id": int, "created": bool}`. `id` is `-1` on
-failure. If `addr_end` is set to a value different from `addr` but
+Returns: JSON `{"id": int, "created": bool, "addr_hex": str,
+"enabled": bool, "conflict_id": int}`. `id` is `-1` on failure.
+`enabled` is the state after all fields were applied; `enabled` from
+`fields` is applied last, with the final type and address. A `PC_EXEC`
+breakpoint on an address that another enabled `PC_EXEC` holds stays
+disabled: `conflict_id` is that breakpoint, the reply carries `warning`
+and the call still succeeds. If `addr_end` is set to a value different from `addr` but
 `addr_match_mode` is not set to `RANGE` (a new breakpoint starts in
 `SINGLE`), the breakpoint is still created, matches only `addr`, and the
 result also carries `warning`. To watch a range, pass both
@@ -3099,23 +3476,31 @@ Args: `enabled` (bool). Returns: `{"enabled": bool}`.
 
 ### `emu_stack_history_reset`
 
-Flush the ring buffer without disabling the recording flag (= UI
-"Reset history" button before observing a specific code path).
-Returns: `{"reset": true}`.
+Flush the ring buffer without disabling the recording flag (e.g.
+before observing a specific code path; the stack windows do not offer
+this action). Returns: `{"reset": true}`.
 
 ### `emu_stack_regions_add`
 
 Add a monitored region. Args: `name` (max 31 chars), `base` (top =
-highest addr), `limit` (bottom; `base > limit`). Validation in
-`stack_regions_add` (= overlap, duplicate). Returns: `{"index":
-int, "added": bool}` (= `-1` on invalid input).
+highest addr), `limit` (bottom; `base > limit`). `stack_regions_add`
+rejects an invalid name (other characters than letters, digits and
+`_`), a name that another region already has, `base <= limit` and a
+ninth region (at most 8). It does **not** check whether the range
+overlaps another region: overlapping regions can be added, the SP and
+the push/pop counters are then credited to the first of them in the
+list, and `emu_stack_regions_edit` accepts for either of them only a
+range that no longer overlaps (a rename alone is refused). Returns:
+`{"index": int, "added": bool}` (= `-1` on invalid input).
 
 ### `emu_stack_regions_edit`
 
 Edit the region at a given index. Args: `index`, `name`, `base`,
-`limit`. On success the backend also resets the watermark + push/
-pop counters (= old stats do not match the new range). Returns:
-`{"updated": bool}`.
+`limit`. Unlike `emu_stack_regions_add` it also rejects a range that
+overlaps another region (the edited region itself is not counted). On
+success the backend also resets the watermark + push/pop counters
+(= old stats do not match the new range). Returns: `{"updated":
+bool}`.
 
 ### `emu_stack_regions_remove`
 

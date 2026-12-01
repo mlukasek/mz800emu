@@ -88,7 +88,8 @@ void imgui_global_shortcuts(void)
 
     /*
      * Overlay menu (F10) se zde záměrně neobsluhuje: tyto zkratky volá i
-     * okno debuggeru při svém fokusu, kde F10 overlay otevírat nesmí.
+     * okno debuggeru a okno nástroje (ui_window_end()) při svém fokusu, kde
+     * F10 overlay otevírat nesmí (F10 je v debuggeru krok přes instrukci).
      * Otevření F10 je v hlavním okně (main_window.cpp,
      * main_window_overlay_open_key()), zavření obsluhuje overlay sám.
      */
@@ -479,8 +480,6 @@ void imgui_global_shortcuts(void)
             else
 #endif
             {
-                if (!g_debugger.active)
-                    g_dbg_ui.opened_via_alt_d = true;
                 debugger_show_hide_main_window_request();
             }
         };
@@ -648,6 +647,18 @@ void imgui_global_shortcuts(void)
             g_gui->showPsgAudioScopeWindow = !g_gui->showPsgAudioScopeWindow;
         };
 #endif
+#if (MZARCH == 1500) && defined(MZ800EMU_CFG_DEBUGGER_ENABLED)
+        /*
+         * PCG Editor: Alt + Shift + X = toggle okna PCG Editor (prohlížeč
+         * znaků PCG MZ-1500, pcg_window.h). Alt+Shift+G je obsazené (PSG
+         * State); Alt+X bez Shift zůstává volné.
+         */
+        if (ImGui::IsKeyPressed(ImGuiKey_X, false) && io.KeyShift)
+        {
+            g_gui->showPcgEditorWindow = !g_gui->showPcgEditorWindow;
+        };
+#endif
+
         /*
          * gdg-panel F1: Alt + Shift + V = toggle GDG State okno - obslouženo
          * uvnitř `if (Alt+V)` handleru výše (analogie Alt+I / Alt+Shift+I).

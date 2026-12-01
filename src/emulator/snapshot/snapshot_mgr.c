@@ -33,6 +33,7 @@
 #include <time.h>
 #ifdef MZ800EMU_CFG_DEBUGGER_ENABLED
 #include "debugger/trace/ramlog.h"
+#include "hw-generic/gdg/gdg.h" /* gdg_get_total_ticks(): čas načteného stavu pro ramlog */
 #include "debugger/trace/cputrack.h"
 #include "debugger/coverage/coverage.h"
 #endif
@@ -529,6 +530,11 @@ en_SNAPSHOT_RESULT snapshot_save_to_buffer(const char *description,
 }
 
 
+/** @brief Volby právě probíhajícího načtení (en_SNAPSHOT_LOAD_FLAGS), mimo něj 0. */
+static unsigned s_load_flags = SNAPSHOT_LOAD_F_NONE;
+
+static void snapshot_after_components_loaded(void);
+
 /**
  * Společná load logika - manifest + checksum + komponenty
  *
@@ -605,6 +611,22 @@ static en_SNAPSHOT_RESULT snapshot_load_through_io(snapshot_io_t *io)
     }
     if (!snapshot_media_is_replay_load()) snapshot_media_notice_show();
 
+    snapshot_after_components_loaded();
+    return SNAPSHOT_OK;
+}
+
+
+/**
+ * @brief Kroky po načtení stavu všech komponent (společné pro .mzs a checkpoint).
+ *
+ * Přestavba RAM fast-path, odvozený stav devbus, překreslení obrazovky
+ * (bez SNAPSHOT_LOAD_F_NO_SCREEN_REFRESH v `s_load_flags`), videozáznam
+ * a háčky nástrojů debuggeru (ramlog, pokrytí, cputrack sync).
+ *
+ * @pre Stav všech komponent je načtený; vlákno emulátoru v pauze.
+ */
+static void snapshot_after_components_loaded(void)
+{
     /* Po obnově kompletního stavu bezpodmínečně přepočítat RAM fast-path
      * page-table. snap_gdg obnovuje regDMD surovým přiřazením (mimo
      * banking-switch cestu s rebuildem) a běží AŽ PO snap_memory, jehož
@@ -629,15 +651,20 @@ static en_SNAPSHOT_RESULT snapshot_load_through_io(snapshot_io_t *io)
      * před plným překreslením; bez inicializovaného devbus okamžitý návrat. */
     devbus_after_load();
 
-    mzarch_forced_full_screen_refresh();
+    /* Návrat v čase (SNAPSHOT_LOAD_F_NO_SCREEN_REFRESH): framebuffer ze
+     * snapshotu zůstane, překreslení z VRAM by přepsalo už vykreslené řádky
+     * rozpracovaného snímku (změny palety a borderu během snímku). */
+    if (!(s_load_flags & SNAPSHOT_LOAD_F_NO_SCREEN_REFRESH))
+        mzarch_forced_full_screen_refresh();
 
     /* Video záznam: retake nebo šev (časová osa emulace se právě změnila). */
     snap_videorec_after_load();
 
 #ifdef MZ800EMU_CFG_DEBUGGER_ENABLED
     /* Záznam zápisů: záznamy patří k předchozímu stavu - vyprázdnit (nový
-     * segment, běžící záznam pokračuje). */
-    ramlog_clear();
+     * segment, běžící záznam pokračuje); krok zpět záznamy jen ořízne na
+     * čas načteného stavu (ramlog_trim_on_load). */
+    ramlog_after_load(gdg_get_total_ticks());
     /* Pokrytí kódu: načtení snapshotu (i rewind a seek přehrávání) je
      * nespojitost běhu; data se nemažou, jen se započte. */
     coverage_note_discontinuity();
@@ -645,7 +672,150 @@ static en_SNAPSHOT_RESULT snapshot_load_through_io(snapshot_io_t *io)
      * přehrávání mimo dbgapi). */
     cputrack_sync_check();
 #endif
+}
 
+
+/* ========================================================================= */
+/*                     Surový checkpoint v paměti                            */
+/* ========================================================================= */
+
+/** @brief Jméno položky hlavičky surového checkpointu. */
+#define SNAPSHOT_CKPT_HEADER_ENTRY "checkpoint.bin"
+
+/** @brief Značka hlavičky surového checkpointu ("MZCK" little endian). */
+#define SNAPSHOT_CKPT_MAGIC 0x4B435A4Du
+
+/** @brief Verze formátu surového checkpointu (jen paměť procesu, nikdy soubor). */
+#define SNAPSHOT_CKPT_VERSION 1u
+
+/** @brief Jméno komponenty framebufferu v registru (SNAPSHOT_CKPT_F_NO_FRAMEBUFFER). */
+#define SNAPSHOT_CKPT_FB_COMPONENT "framebuffer"
+
+/**
+ * @brief Hlavička surového checkpointu (položka SNAPSHOT_CKPT_HEADER_ENTRY).
+ *
+ * @invariant `magic` == SNAPSHOT_CKPT_MAGIC; formát je platný jen v procesu,
+ *            který checkpoint vytvořil.
+ */
+typedef struct st_SNAPSHOT_CKPT_HEADER {
+    uint32_t magic;          /**< SNAPSHOT_CKPT_MAGIC. */
+    uint32_t version;        /**< SNAPSHOT_CKPT_VERSION. */
+    int32_t architecture;    /**< MZARCH při uložení. */
+    uint32_t flags;          /**< en_SNAPSHOT_CKPT_FLAGS při uložení. */
+} st_SNAPSHOT_CKPT_HEADER;
+
+
+/**
+ * @brief Přečte hlavičku checkpointu.
+ * @return true = hlavička je a má správnou značku.
+ */
+static bool snapshot_ckpt_read_header(const st_SNAPSHOT_RAW *raw, st_SNAPSHOT_CKPT_HEADER *h)
+{
+    snapshot_io_t *io = snapshot_io_open_read_raw(raw);
+    if (!io) return false;
+    en_SNAPSHOT_RESULT r = snapshot_io_read_bin_into(io, SNAPSHOT_CKPT_HEADER_ENTRY, (uint8_t *)h, sizeof(*h));
+    snapshot_io_close(io);
+    return r == SNAPSHOT_OK && h->magic == SNAPSHOT_CKPT_MAGIC;
+}
+
+
+bool snapshot_checkpoint_has_framebuffer(const st_SNAPSHOT_RAW *raw)
+{
+    st_SNAPSHOT_CKPT_HEADER h;
+    if (!snapshot_ckpt_read_header(raw, &h)) return false;
+    return !(h.flags & SNAPSHOT_CKPT_F_NO_FRAMEBUFFER);
+}
+
+
+en_SNAPSHOT_RESULT snapshot_checkpoint_save(unsigned flags, const st_SNAPSHOT_RAW *base, size_t *page_bytes,
+                                            st_SNAPSHOT_RAW **out_raw)
+{
+    if (out_raw) *out_raw = NULL;
+    if (!out_raw) return SNAPSHOT_ERR_IO;
+    if (!EMULATOR_TEST_PAUSED && !EMULATOR_TEST_SNAPSHOT_SAFEPOINT) return SNAPSHOT_ERR_NOT_PAUSED;
+
+    st_SNAPSHOT_CONTEXT ctx = {
+        .io = snapshot_io_open_write_raw(base, page_bytes),
+        .format_version = SNAPSHOT_FORMAT_VERSION,
+        .architecture = MZARCH,
+        .saving = true,
+        .for_checkpoint = true
+    };
+
+    st_SNAPSHOT_CKPT_HEADER h = {
+        .magic = SNAPSHOT_CKPT_MAGIC,
+        .version = SNAPSHOT_CKPT_VERSION,
+        .architecture = MZARCH,
+        .flags = flags
+    };
+    en_SNAPSHOT_RESULT result = snapshot_io_write_bin(ctx.io, SNAPSHOT_CKPT_HEADER_ENTRY,
+                                                      (const uint8_t *)&h, sizeof(h));
+    for (int i = 0; (result == SNAPSHOT_OK) && (i < g_snapshot_registry_count); i++) {
+        if ((flags & SNAPSHOT_CKPT_F_NO_FRAMEBUFFER)
+            && strcmp(g_snapshot_registry[i].name, SNAPSHOT_CKPT_FB_COMPONENT) == 0) continue;
+        result = g_snapshot_registry[i].save_cb(&ctx);
+        if (result != SNAPSHOT_OK) {
+            SNAP_ERR("checkpoint", "error in component '%s': %s",
+                     g_snapshot_registry[i].name, snapshot_result_to_string(result));
+        }
+    }
+    if (result != SNAPSHOT_OK) {
+        snapshot_io_close(ctx.io);
+        return result;
+    }
+    return snapshot_io_close_to_raw(ctx.io, out_raw);
+}
+
+
+en_SNAPSHOT_RESULT snapshot_checkpoint_load(const st_SNAPSHOT_RAW *raw, unsigned flags)
+{
+    if (!raw) return SNAPSHOT_ERR_IO;
+    if (!EMULATOR_TEST_PAUSED) return SNAPSHOT_ERR_NOT_PAUSED;
+
+    st_SNAPSHOT_CKPT_HEADER h;
+    if (!snapshot_ckpt_read_header(raw, &h)) return SNAPSHOT_ERR_CORRUPTED;
+    if (h.version != SNAPSHOT_CKPT_VERSION) return SNAPSHOT_ERR_VERSION;
+    if (h.architecture != MZARCH) return SNAPSHOT_ERR_ARCHITECTURE;
+
+    /* Revize stavu (state_rev.h, Z5): i načtení, které selže uprostřed,
+     * stav mohlo změnit. */
+    STATE_REV_BUMP(STATE_REV_SRC_SNAPSHOT);
+
+    st_SNAPSHOT_CONTEXT ctx = {
+        .io = snapshot_io_open_read_raw(raw),
+        .format_version = SNAPSHOT_FORMAT_VERSION,
+        .architecture = MZARCH,
+        .saving = false,
+        .for_checkpoint = true
+    };
+
+    /* Komponenty v pořadí registru jako snapshot_load_through_io();
+     * zpráva o médiích jen mimo načtení záznamu vstupů. */
+    en_SNAPSHOT_RESULT result = SNAPSHOT_OK;
+    snapshot_media_notice_begin();
+    for (int i = 0; i < g_snapshot_registry_count; i++) {
+        if ((h.flags & SNAPSHOT_CKPT_F_NO_FRAMEBUFFER)
+            && strcmp(g_snapshot_registry[i].name, SNAPSHOT_CKPT_FB_COMPONENT) == 0) continue;
+        result = g_snapshot_registry[i].load_cb(&ctx);
+        if (result != SNAPSHOT_OK) {
+            if (g_snapshot_registry[i].is_optional) {
+                SNAP_WARN("checkpoint", "optional component '%s': %s",
+                          g_snapshot_registry[i].name, snapshot_result_to_string(result));
+                result = SNAPSHOT_OK;
+                continue;
+            }
+            SNAP_ERR("checkpoint", "error in component '%s': %s",
+                     g_snapshot_registry[i].name, snapshot_result_to_string(result));
+            break;
+        }
+    }
+    if (!snapshot_media_is_replay_load()) snapshot_media_notice_show();
+    snapshot_io_close(ctx.io);
+    if (result != SNAPSHOT_OK) return result;
+
+    s_load_flags = flags;
+    snapshot_after_components_loaded();
+    s_load_flags = SNAPSHOT_LOAD_F_NONE;
     return SNAPSHOT_OK;
 }
 
@@ -673,6 +843,15 @@ en_SNAPSHOT_RESULT snapshot_load(const char *filepath)
 #endif
     }
     return result;
+}
+
+
+en_SNAPSHOT_RESULT snapshot_load_from_buffer_ex(const uint8_t *data, size_t size, unsigned flags)
+{
+    s_load_flags = flags;
+    en_SNAPSHOT_RESULT r = snapshot_load_from_buffer(data, size);
+    s_load_flags = SNAPSHOT_LOAD_F_NONE;
+    return r;
 }
 
 

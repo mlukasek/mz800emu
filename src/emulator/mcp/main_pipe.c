@@ -390,6 +390,9 @@ static gpointer _stdin_reader_thread(gpointer data)
 /* CLI - whitelist                                                         */
 /* ====================================================================== */
 
+/** @brief Hodnoty --cmt-order (pořadí souborů z adresáře, cmt_cli.h); zakončené NULL. */
+static const char *const g_pipe_cmt_order_values[] = { "name", "time", NULL };
+
 /**
  * @brief Whitelist CLI options pro mz800emu_pipe.
  *
@@ -403,11 +406,14 @@ static gpointer _stdin_reader_thread(gpointer data)
  *  - --home-dir / --cfg-dir / --work-dir (= override paths pro
  *    asset directories - klíčové pro CI / batch runtime)
  *  - --config (= explicit cesta k INI)
- *  - --no-save-ini / --no-first-run-windows (= chování v CI)
- *  - --cmt, --cmt-play, --cmt-play-pause, --cmt-boot (= páska ve
- *    virtuálním CMT od startu, pro AI klienty i testy; viz cmt_cli.h)
+ *  - --no-save-ini / --no-version-check (= chování v CI; zastaralý alias
+ *    --no-first-run-windows má stejný účinek jako --no-version-check)
+ *  - --cmt (víckrát, i adresář), --cmt-recursive, --cmt-order, --cmt-play,
+ *    --cmt-play-pause, --cmt-boot (= páska ve virtuálním CMT od startu, pro
+ *    AI klienty i testy; viz cmt_cli.h)
  *  - --fdd, --fdd0 .. --fdd7, --fdd-readonly (= DSK obrazy v disketových
  *    mechanikách od startu; viz fdc_cli.h)
+ *  - --qd, --qd-readonly (= Quick Disk od startu; viz qdisk_cli.h)
  *
  * Ostatní vyhradíme pro standardní `mz800emu.exe`.
  */
@@ -432,11 +438,23 @@ static const st_SDLAPP_OPTION_DEF g_pipe_known_options[] = {
       "Path to the main config file (mz<arch>emu.ini)." },
     { "--no-save-ini",          SDLAPP_OPTION_FLAG,  SDLAPP_OPTVAL_NONE,   NULL, NULL,
       "Do not write the .ini file at exit." },
+    { "--no-version-check",     SDLAPP_OPTION_FLAG,  SDLAPP_OPTVAL_NONE,   NULL, NULL,
+      "Do not check online for a new version at this start, even when the "
+      "check period saved in the .ini file says so." },
     { "--no-first-run-windows", SDLAPP_OPTION_FLAG,  SDLAPP_OPTVAL_NONE,   NULL, NULL,
-      "Suppress About + Version Check windows on first run." },
-    { "--cmt",                  SDLAPP_OPTION_VALUE, SDLAPP_OPTVAL_STRING, NULL, "<filepath>",
+      "Deprecated, use --no-version-check (same effect)." },
+    { "--ui-dpi-scale",         SDLAPP_OPTION_VALUE, SDLAPP_OPTVAL_STRING, NULL, "<scale>",
+      "Force the monitor scale used by the UI (no effect without a window; "
+      "accepted so that the same command line works in pipe mode)." },
+    { "--cmt",                  SDLAPP_OPTION_VALUE, SDLAPP_OPTVAL_STRING, NULL, "<filepath|dir>",
       "Insert a tape into the virtual cassette recorder at startup "
-      "(CMT hack off for this session)." },
+      "(CMT hack off for this session). Repeatable (a new tape from all "
+      "files in the given order); a directory adds its .mzf, .m12 and .mzt files." },
+    { "--cmt-recursive",        SDLAPP_OPTION_FLAG,  SDLAPP_OPTVAL_NONE,   NULL, NULL,
+      "With --cmt <dir>: also take files from subdirectories." },
+    { "--cmt-order",            SDLAPP_OPTION_VALUE, SDLAPP_OPTVAL_ENUM,   g_pipe_cmt_order_values, "<name|time>",
+      "With --cmt <dir>: file order by name or by modification time "
+      "(this start only; INI [CMT] dir_order is kept)." },
     { "--cmt-play",             SDLAPP_OPTION_FLAG,  SDLAPP_OPTVAL_NONE,   NULL, NULL,
       "With --cmt: press PLAY after inserting the tape." },
     { "--cmt-play-pause",       SDLAPP_OPTION_FLAG,  SDLAPP_OPTVAL_NONE,   NULL, NULL,
@@ -464,6 +482,11 @@ static const st_SDLAPP_OPTION_DEF g_pipe_known_options[] = {
       "Same as --fdd 7=<filepath>." },
     { "--fdd-readonly",         SDLAPP_OPTION_VALUE, SDLAPP_OPTVAL_STRING, NULL, "<N>",
       "Write-protect floppy drive N (0-7) for this session only (repeatable)." },
+    { "--qd",                   SDLAPP_OPTION_VALUE, SDLAPP_OPTVAL_STRING, NULL, "<filepath|dir>",
+      "Insert a Quick Disk at startup: an .mzq or .qdf image, or a directory "
+      "(virtual Quick Disk); the path is saved to the INI unless --no-save-ini." },
+    { "--qd-readonly",          SDLAPP_OPTION_FLAG,  SDLAPP_OPTVAL_NONE,   NULL, NULL,
+      "Write-protect the Quick Disk for this session only." },
     { NULL, SDLAPP_OPTION_FLAG, SDLAPP_OPTVAL_NONE, NULL, NULL, NULL }
 };
 
@@ -598,6 +621,15 @@ int mcp_pipe_main(int argc, char *argv[])
 
     i18n_init();
     cfgmain_init();
+
+    /* Úklid po dřívějším pádu jako v main(): neúplný dočasný soubor
+     * "<INI>.tmp-XXXXXX" starší než CFGROOT_STALE_TEMP_AGE_S. S --no-save-ini
+     * ne (takový běh do adresáře nastavení nezapisuje). */
+    if (!sdlapp_option_present("--no-save-ini"))
+    {
+        (void)cfgroot_remove_stale_temp_files(g_cfgmain, CFGROOT_STALE_TEMP_AGE_S);
+    };
+
     i18n_lang_apply();
 
     if (!iface_init())
@@ -747,6 +779,11 @@ int mcp_pipe_main(int argc, char *argv[])
      * vlákno neběží, takže žádný emit z BP hooku nemůže nastat. */
     trap_manager_shutdown();
     event_bus_shutdown();
+
+    /* Druhá fáze uložení konfigurace (první je cfgmain_exit_core() na vlákně
+     * emulátoru): hlavní vlákno sebere hodnoty modulů UI, zapíše INI a zruší
+     * kořen. Po g_thread_join() a před iface_exit() (háčky UI čtou g_gui). */
+    cfgmain_exit_finish();
 
     iface_exit();
     sdlapp_destroy(g_sdlapp);

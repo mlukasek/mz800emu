@@ -245,14 +245,16 @@ typedef struct st_QDISK
     /* Fáze 2 (qdisk-rewrite): 3-state Read-Only model (paralela k FDC).
      *
      *   user_readonly = persistentní user volba (CFGELM "mz1f11_write_protected")
-     *   fs_readonly   = runtime auto-detekce z filesystému (W_OK access)
+     *   fs_readonly   = runtime auto-detekce z filesystému (W_OK access);
+     *                   1 také pro obraz QDF (emulátor ho umí jen číst,
+     *                   qdisk_qdf.h)
      *   readonly      = efektivní (= user_readonly || fs_readonly)
      *
      * Status flag QDSTS_IMG_READONLY i handler.status READ_ONLY bit reflektují
      * efektivní hodnotu. Pole se přepočítává v qdisk_open_image() a v
      * qdisk_set_write_protected(); v qdisk_close() se vynulují. */
     int user_readonly;         /**< persistentní user pref (mirror CFGELM mz1f11_write_protected) */
-    int fs_readonly;           /**< runtime: soubor nemá W_OK přístup */
+    int fs_readonly;           /**< runtime: soubor nemá W_OK přístup, nebo jde o obraz QDF (jen pro čtení) */
     int readonly;              /**< efektivní = user_readonly || fs_readonly */
 
     /* Fáze 3 (qdisk-rewrite): volba storage mode (CACHED / DIRECT / DISCARD).
@@ -311,20 +313,62 @@ extern "C"
     /**
      * @brief Mount image nebo adresáře virtuálního QD (výběr z dialogu).
      *
-     * Image (`is_dir` == 0, typ IMAGE): neexistující soubor se vytvoří,
-     * pak qdisk_open_image() (cesta do INI). Adresář (`is_dir` != 0, typ
-     * VIRTUAL): qdisk_virt_open_directory(). Obnoví cestu pro menu.
+     * Image (`is_dir` == 0, typ IMAGE): neexistující soubor se vytvoří
+     * (nový obraz MZQ), pak qdisk_open_image() (cesta do INI). Neexistující
+     * soubor s příponou .qdf se nevytvoří (vznikl by zapisovatelný MZQ
+     * se jménem QDF): chyba přes baseui_error() a návrat -2, mechanika
+     * se nemění. Adresář (`is_dir` != 0, typ VIRTUAL):
+     * qdisk_virt_open_directory(). Obnoví cestu pro menu.
      * Je-li médium po otevření připravené, zapíše cestu do historie
      * naposledy vložených médií (recent_media_add(RECENT_MEDIA_QD)).
      *
      * @param path   Cesta (zkopíruje se).
      * @param is_dir 0 = soubor image, jinak adresář.
      * @return 0 = mount proveden (chyby otevření hlásí qdisk sám);
-     *         -1 = prázdná cesta nebo typ mechaniky neodpovídá `is_dir`.
+     *         -1 = prázdná cesta nebo typ mechaniky neodpovídá `is_dir`;
+     *         -2 = nový obraz s příponou .qdf (nevytváří se).
      * @pre Emu vlákno (zásah device_request) nebo emulace nestojí
      *      uprostřed přístupu na QD.
      */
     int qdisk_mount_path(const char *path, int is_dir);
+
+    /**
+     * @brief Vloží existující obraz MZ-1F11 bez zápisu do nastavení (INI).
+     *
+     * Pro obraz z dočasného souboru (MCP `media_insert` s `bytes_b64`):
+     * otevře obraz jako qdisk_mount_path(), ale `mz1f11_std_filepath`
+     * a `mz1f11_write_protected` (CFGELM) se nezmění, příští start tedy
+     * vloží obraz z INI. Ochrana proti zápisu @p readonly platí jen pro
+     * vložený obraz (jako override zavaděče Unicard). Obraz se nevytváří
+     * a do historie naposledy vložených médií se nezapisuje. Menu ukáže
+     * cestu vloženého obrazu.
+     *
+     * Mechaniku, která není připojená jako MZ-1F11 (typ IMAGE), nejdřív
+     * přepne stejnými kroky jako volba v menu
+     * (qdisk_switch_to_mz1f11_no_open(), sdílí ji
+     * qdisk_apply_connection(QDISK_REQ_MZ1F11)), jen bez otevření obrazu
+     * z nastavení; typ mechaniky se tím změní i v INI. Cesta
+     * `mz1f11_std_filepath` se nemění ani tehdy, když soubor z nastavení
+     * neexistuje (volba v menu by ji smazala a ohlásila chybu).
+     *
+     * Omezení: každé qdisk_open() (např. změna režimu úložiště, nové
+     * připojení mechaniky, načtení snapshotu se změnou typu, konec
+     * přehrávání vstupů) otevře znovu obraz podle INI, ne tento obraz.
+     *
+     * @param path     Cesta k existujícímu souboru `.mzq` (zkopíruje se).
+     * @param readonly 1 = ochrana proti zápisu, 0 = bez ochrany (souborová
+     *                 ochrana souboru platí dál).
+     * @param[out] switched Nepovinné (NULL): 1 = mechanika se přepnula na
+     *                 MZ-1F11, jinak 0.
+     * @return 0 = otevření provedeno (zda je obraz připravený, ukáže
+     *         `g_qdisk.filename` / `status`; chybu hlásí qdisk sám);
+     *         -1 = prázdná cesta (beze změny).
+     * @pre Emu vlákno pod device_state_lock().
+     * @post Mechanika je připojená jako MZ-1F11; úspěch: `g_qdisk.filename`
+     *       = @p path. `mz1f11_std_filepath` a `mz1f11_write_protected`
+     *       beze změny.
+     */
+    int qdisk_mount_image_keep_cfg(const char *path, int readonly, int *switched);
 
     /**
      * @brief Vrať aktuální storage mode jako string z CFGELM.
