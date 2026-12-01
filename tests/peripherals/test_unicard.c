@@ -3163,7 +3163,8 @@ void test_unicard_info_rev2(void)
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(UC_INFO_BOARD_MK3B, info[1], "deska mk3b");
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(UNICARD_NET_INFO_FEATURE, info[3], "jen NET (relay vždy nastavená), bez Wi-Fi, cloudu a NTP");
     uint16_t flags = info[8] | (info[9] << 8);
-    TEST_ASSERT_EQUAL_HEX16_MESSAGE(0x01FF, flags, "příznaky UC jako firmware 0.37 (i cloud bez sítě)");
+    TEST_ASSERT_EQUAL_HEX16_MESSAGE(0x03FF, flags,
+                                    "příznaky UC jako firmware 0.37 a ftp: (0200h) z 0.38 (i cloud bez sítě)");
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, info[10], "vydaný firmware: bez přípony [10]");
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, info[11], "vydaný firmware: bez přípony [11]");
     TEST_ASSERT_EQUAL_HEX8_MESSAGE(0x00, uc_master_status() & UNICARD_STS_DOUTRQ, "po 16 B konec výstupu");
