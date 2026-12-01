@@ -313,7 +313,11 @@ void mzfatal_enable(const char *program_tag, const char *log_path)
     }
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     _set_error_mode(_OUT_TO_STDERR);
+#if defined(_MSC_VER) || defined(_UCRT)
+    /* Jen UCRT (UCRT64) a MSVC: msvcrt.dll (MINGW64) funkci nemá, i když ji
+     * hlavičky mingw-w64 deklarují (sestavení by skončilo chybou linkeru). */
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
     signal(SIGABRT, mzfatal_on_abort);
     SetUnhandledExceptionFilter(mzfatal_on_exception);
 #else
