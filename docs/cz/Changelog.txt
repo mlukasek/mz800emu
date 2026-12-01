@@ -1,3 +1,5 @@
+	- Unicard - historie kroku zpět skončí i u zápisů na SD kartu, které nejdou přes souborové operace repozitáře: připojení jednotky (zápis /unicard/fd0.cfg-fd3.cfg, ramdisc.cfg, qd.cfg, emm.cfg, sasi.cfg), SETCONFIG (network.cfg, unicard.cfg), COPY a stažení ze svazků cloud: a ftp: do souboru na SD kartě, změny ve složce svazku ftp: (MKDIR, UNLINK, RENAME) a zápis konfigurace mechaniky, kterou do ní vložil uživatel emulátoru. Krok zpět takový zápis nevrátí, proto se osa historie ukončí (důvod unicard_sd) jako u ostatních zápisů karty; krok zpět se zastaví na začátku nové osy.
+
 	- BUGFIX: Build - v prostředí MSYS2 MINGW64 (msvcrt.dll) skončilo sestavení chybou linkeru: hlášení pádů volalo _set_abort_behavior, kterou má jen UCRT (UCRT64) a MSVC. S msvcrt se teď nevolá; hlášení pádů zůstává (zpráva abort jde na stderr).
 
 	- BUGFIX: Unicard - nastavení času souboru (UTIME) na Windows posunulo čas o hodinu, když datum souboru leželo v jiném (letním nebo zimním) čase než dnešek: knihovna C převáděla místní čas posunem platným dnes, ne v den souboru. Čas se teď zapisuje přímo v UTC. Test cmdUTIME proto od konce října selhával; zkouší letní i zimní datum.

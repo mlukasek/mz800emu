@@ -952,6 +952,20 @@ if(Python3_FOUND)
         SKIP_RETURN_CODE 77
     )
 
+    # Unicard uc3 v0.37: MOUNT, SETCONFIG a COPY zapíší na SD kartu a osu
+    # historie ukončí (řez unicard_sd); krok zpět za zápis nevede. Bez binárky 77.
+    add_test(
+        NAME    mcp_unicard_history
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_unicard_history.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_unicard_history PROPERTIES
+        LABELS  "e2e;mcp;pipe;unicard"
+        TIMEOUT 180
+        SKIP_RETURN_CODE 77
+    )
+
     # MZ-800, režim MZ-700: čtení přes RF s rovinou II, IV a SEARCH vidí latch
     # čtvrtého video čtení buňky 39 posledního řádku. Měřicí program
     # tests/data/mz700_vram_wf/wf700_meas2.mzf, hodnoty změřené na skutečném

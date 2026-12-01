@@ -2920,6 +2920,9 @@ void unicard_fdcfg_sync_uc3 ( int drive_id, const char *cfg_full ) {
         g_free ( basename );
     };
     if ( text ) {
+        /* Zápis na SD kartu (adresář hostitele) se krokem zpět nevrátí: osa
+         * historie končí (replay.h, řez unicard_sd). */
+        replay_hist_note_cut ( "unicard_sd" );
         g_file_set_contents ( cfg_full, text, strlen ( text ), NULL );
         g_free ( text );
     };
@@ -2954,6 +2957,9 @@ FRESULT unicard_mount_cfg_set ( uint8_t dev_id, const char *card_path ) {
         unicard_warn_readonly_blocked ( );
         return FR_WRITE_PROTECTED;
     };
+    /* Zápis na SD kartu (adresář hostitele) se krokem zpět nevrátí: osa
+     * historie končí (replay.h, řez unicard_sd). */
+    replay_hist_note_cut ( "unicard_sd" );
 
     char *dir = g_build_filename ( unicard_get_sd_root_dirpath ( ), UNICARD_UNIMGR_DIR, NULL );
     char *cfg = g_build_filename ( dir, cfg_name[dev_id], NULL );
@@ -3181,6 +3187,9 @@ FRESULT unicard_config_set ( const char *section, const char *key, const char *v
         unicard_warn_readonly_blocked ( );
         return FR_WRITE_PROTECTED;
     };
+    /* Zápis na SD kartu (adresář hostitele) se krokem zpět nevrátí: osa
+     * historie končí (replay.h, řez unicard_sd). */
+    replay_hist_note_cut ( "unicard_sd" );
     char *dir = g_build_filename ( unicard_get_sd_root_dirpath ( ), UNICARD_UNIMGR_DIR, NULL );
     if ( !g_file_test ( dir, G_FILE_TEST_IS_DIR ) ) g_mkdir ( dir, 0755 );
     char *path = g_build_filename ( dir, name, NULL );
@@ -3296,6 +3305,10 @@ static FRESULT unicard_copy_begin ( char *src, char *dst ) {
     };
 
     if ( res == FR_OK ) {
+        /* Zápis cíle na SD kartu (COPY, stažení z cloud: a ftp:) nebo do
+         * složky ftp: se krokem zpět nevrátí: osa historie končí (replay.h,
+         * řez unicard_sd). */
+        replay_hist_note_cut ( "unicard_sd" );
         /* Po kusech na pozadí: obrazy disků mají i stovky MB (karta jinak drží Z80 ve WAIT). */
         GStatBuf st;
         s_copy.in = g_fopen ( src, "rb" );
@@ -3576,6 +3589,8 @@ FRESULT unicard_ftp_put_start ( const char *src_path, const char *ftp_path ) {
 
 
 FRESULT unicard_ftp_mkdir ( const char *path ) {
+    /* Složka ftp: na hostiteli: změna se krokem zpět nevrátí (řez jako u SD karty). */
+    replay_hist_note_cut ( "unicard_sd" );
     char *h = unicard_ftp_resolve ( path, 1 );
     FRESULT r = ( h && ( 0 == g_mkdir ( h, 0777 ) ) ) ? FR_OK : FR_DENIED;
     g_free ( h );
@@ -3584,6 +3599,8 @@ FRESULT unicard_ftp_mkdir ( const char *path ) {
 
 
 FRESULT unicard_ftp_unlink ( const char *path ) {
+    /* Složka ftp: na hostiteli: změna se krokem zpět nevrátí (řez jako u SD karty). */
+    replay_hist_note_cut ( "unicard_sd" );
     char *h = unicard_ftp_resolve ( path, 1 );
     FRESULT r = FR_NO_FILE;
     if ( h && g_file_test ( h, G_FILE_TEST_IS_DIR ) ) r = ( 0 == g_rmdir ( h ) ) ? FR_OK : FR_DENIED;
@@ -3599,6 +3616,8 @@ FRESULT unicard_ftp_rename ( const char *from, const char *to ) {
     unicard_ftp_server ( from, s1, sizeof ( s1 ) );
     unicard_ftp_server ( to, s2, sizeof ( s2 ) );
     if ( g_ascii_strcasecmp ( s1, s2 ) ) return FR_INVALID_NAME;     /* jen na stejném serveru */
+    /* Složka ftp: na hostiteli: změna se krokem zpět nevrátí (řez jako u SD karty). */
+    replay_hist_note_cut ( "unicard_sd" );
     char *a = unicard_ftp_resolve ( from, 1 ), *b = unicard_ftp_resolve ( to, 1 );
     FRESULT r = ( a && b && g_file_test ( a, G_FILE_TEST_EXISTS ) && ( 0 == g_rename ( a, b ) ) ) ? FR_OK : FR_DENIED;
     g_free ( a );

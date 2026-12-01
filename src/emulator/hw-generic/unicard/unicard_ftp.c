@@ -42,6 +42,7 @@ typedef int SOCKET;
 #include "unicard.h"
 #include "unimgr_commands.h"
 #include "unicard_ftp.h"
+#include "replay.h"
 
 #define FTP_TIMEOUT_MS  10000
 #define FTP_NAME        17          /* a server's name (a section), with its 0 */
@@ -695,6 +696,9 @@ int unicard_ftpc_get ( const char *path, char *dst_host ) {
         g_free ( dst_host );
         return err;
     };
+    /* The download writes a file on the SD card: a step back cannot undo it, the history timeline ends
+     * (replay.h, cut unicard_sd). */
+    replay_hist_note_cut ( "unicard_sd" );
     r->local = dst_host;
     return req_start ( r );
 }
