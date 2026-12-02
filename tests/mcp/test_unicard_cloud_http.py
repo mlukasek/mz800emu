@@ -27,6 +27,7 @@ import json
 import os
 import socket
 import sys
+import shutil
 import tempfile
 import threading
 import urllib.parse
@@ -182,6 +183,7 @@ def main():
         return 1
     finally:
         srv.shutdown()
+        shutil.rmtree(tmp, ignore_errors=True)
     print("PASS")
     return 0
 

@@ -22,6 +22,7 @@ import socket
 import struct
 import subprocess
 import sys
+import shutil
 import tempfile
 import threading
 import time
@@ -346,12 +347,15 @@ def main():
     relay = Relay()
     print(f"\n=== {exe.name}: relay tcp {relay.tcp}, ws {relay.ws} ===")
     ok = True
-    for kind in ("tcp", "ws"):
-        try:
-            game(exe, tmp, relay, kind)
-        except h.TestFailure as e:
-            print(f"  FAILED: {e}")
-            ok = False
+    try:
+        for kind in ("tcp", "ws"):
+            try:
+                game(exe, tmp, relay, kind)
+            except h.TestFailure as e:
+                print(f"  FAILED: {e}")
+                ok = False
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     print("\nRESULT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 
