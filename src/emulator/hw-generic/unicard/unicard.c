@@ -2704,9 +2704,7 @@ FRESULT unicard_rename ( const char *old_path, const char *new_path ) {
 }
 
 
-#ifdef _WIN32
-#include <windows.h>   /* SetFileTime */
-#else
+#ifndef _WIN32
 #include <utime.h>     /* utime, utimbuf */
 #endif
 
@@ -2757,24 +2755,29 @@ FRESULT unicard_utime ( const char *path, const uint8_t fat_dt[6] ) {
 
     FRESULT ret = FR_OK;
 #ifdef _WIN32
-    /* Not _utime: the CRT turns the time into the local time with today's daylight saving offset, not that of the
-     * date (a summer date set in the winter came back from g_stat, which reads the UTC time, an hour later; the test
-     * cmdUTIME failed from 25 October). SetFileTime takes the UTC time (FILETIME: 100 ns since 1601). */
-    wchar_t *wfull = (wchar_t*) g_utf8_to_utf16 ( full, -1, NULL, NULL, NULL );
-    HANDLE h = wfull ? CreateFileW ( wfull, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                     NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL ) : INVALID_HANDLE_VALUE;
-    g_free ( wfull );
-    if ( INVALID_HANDLE_VALUE == h ) {
-        ret = FR_DISK_ERR;
-    } else {
-        ULARGE_INTEGER u;
-        u.QuadPart = ( (uint64_t) t + 11644473600ULL ) * 10000000ULL;
-        FILETIME ft;
-        ft.dwLowDateTime = u.LowPart;
-        ft.dwHighDateTime = u.HighPart;
-        if ( !SetFileTime ( h, NULL, &ft, &ft ) ) ret = FR_DISK_ERR;
-        CloseHandle ( h );
+    /* Čas se zapisuje přes SetFileTime() přímo v UTC. _wutime() z msvcrt.dll
+     * (MSYS2 MINGW64) převádí time_t přes místní čas s posunem letního času
+     * platným DNES, ne v den souboru: letní datum nastavené v zimě (a naopak)
+     * bylo o hodinu jinde, než ho pak vrátí g_stat() (UTC). UCRT tím netrpí,
+     * SetFileTime() je správně v obou. FILETIME = 100 ns od 1601-01-01 UTC,
+     * time_t = s od 1970-01-01 UTC; rozdíl 11644473600 s.
+     * Cesta v UTF-8 -> UTF-16 (CreateFileA by brala kódovou stránku ANSI).
+     * FILE_FLAG_BACKUP_SEMANTICS: otevře i adresář. Čas vytvoření se nemění. */
+    ULARGE_INTEGER ft_val;
+    ft_val.QuadPart = ( (ULONGLONG) ( (int64_t) t + 11644473600LL ) ) * 10000000ULL;
+    FILETIME ft;
+    ft.dwLowDateTime  = ft_val.LowPart;
+    ft.dwHighDateTime = ft_val.HighPart;
+    gunichar2 *full_w = g_utf8_to_utf16 ( full, -1, NULL, NULL, NULL );
+    HANDLE h = INVALID_HANDLE_VALUE;
+    if ( full_w ) {
+        h = CreateFileW ( (LPCWSTR) full_w, FILE_WRITE_ATTRIBUTES,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                          OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL );
     };
+    if ( ( h == INVALID_HANDLE_VALUE ) || ( !SetFileTime ( h, NULL, &ft, &ft ) ) ) ret = FR_DISK_ERR;
+    if ( h != INVALID_HANDLE_VALUE ) CloseHandle ( h );
+    g_free ( full_w );
 #else
     struct utimbuf utb;
     utb.actime  = t;

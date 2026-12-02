@@ -1827,6 +1827,26 @@ if(Python3_FOUND)
                    "(Python ${Python3_VERSION})")
 
     # -----------------------------------------------------------
+    # MZ-800: poloha čtení v instrukci Z80 podle délek M-cyklů (pipe)
+    # -----------------------------------------------------------
+    # Měřicí program tests/data/z80_mcycle/zt_mcycle.mzf dal na skutečném
+    # MZ-800 (2026-12-01) vzdálenosti čtení HBLN podle Zilog UM0080: INI,
+    # IND, INIR čtou port v T13, LD A,(IX+d) a BIT b,(IX+d) data v T19.
+    add_test(
+        NAME    mcp_z80_mcycle
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_z80_mcycle.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_z80_mcycle PROPERTIES
+        LABELS  "e2e;mcp;pipe"
+        TIMEOUT 120
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_z80_mcycle "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
     # MZ-800: input_send_joystick i na portu bez zařízení (pipe)
     # -----------------------------------------------------------
     # Výchozí INI má joy1_type = joy2_type = NONE; stisk z MCP musí program
@@ -2640,6 +2660,27 @@ if(Python3_FOUND)
         TIMEOUT 120
     )
     message(STATUS "  tests/mcp: registered mcp_trace_marklog "
+                   "(Python ${Python3_VERSION})")
+
+    # -----------------------------------------------------------
+    # Trace-suite: čas záznamů konzistentní i na konci snímku (CLI)
+    # -----------------------------------------------------------
+    # hwlog (HS hrany bez decimace), iorqlog a intlog na MZ-800, MZ-700 PAL
+    # a MZ-1500: pxclk_total = screens_total * pxclk_per_screen +
+    # pxclk_in_screen u každého záznamu (HS_END posledního řádku nesl číslo
+    # snímku o 1 menší).
+    add_test(
+        NAME    mcp_trace_time
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_trace_time.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_trace_time PROPERTIES
+        LABELS  "e2e;trace"
+        TIMEOUT 300
+        SKIP_RETURN_CODE 77
+    )
+    message(STATUS "  tests/mcp: registered mcp_trace_time "
                    "(Python ${Python3_VERSION})")
 
     # -----------------------------------------------------------

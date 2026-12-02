@@ -7,7 +7,8 @@
  *
  * Dále pokrývá WRITE TRACK (formátování stopy) nad místní instancí chipu
  * a mechaniky s paměťovým DSK obrazem: velikost sektoru podle kódu N
- * z ID pole (128 << N) a délku dat sektoru v Sector Info.
+ * z ID pole (128 << N) a délku dat sektoru v Sector Info. Multi-blokový
+ * WRITE SECTOR přes konec stopy (přechodný RNF s BUSY jako u čtení).
  *
  * Licence: GPLv3
  */
@@ -381,48 +382,68 @@ void test_wd279x_write_track_invalid_size_code ( void ) {
 
 
 /* ================================================================
- * WRITE SECTOR multi - konec stopy.
+ * WRITE SECTOR multi-blok přes konec stopy.
  * ================================================================ */
 
+/** @brief Přečte STATUS chipu (true-bus hodnota, s vedlejšími efekty čtení). */
+static uint8_t wm_status ( void ) {
+    uint8_t v = 0xFF;
+    wd279x_read_byte ( &s_chip, FDCPORT_CMDSTS, &v );
+    return v;
+}
+
+/** @brief Zapíše jeden sektor 256 B s výplní @p fill do registru DATA. */
+static void wm_write_sector_data ( uint8_t fill ) {
+    uint16_t i;
+    for ( i = 0; i < 256; i++ ) {
+        uint8_t v = fill;
+        wd279x_write_byte ( &s_chip, FDCPORT_DATA, &v );
+    }
+}
+
 /**
- * @brief Vícesektorový zápis od posledního sektoru stopy: po přenosu sektoru
- *        jednou BUSY+RNF, pak 0x00 (jako konec stopy u čtení).
+ * @brief Multi-blokový WRITE SECTOR za posledním sektorem stopy: přechodný RNF s BUSY.
  *
- * MZ-800 Disk BASIC 2Z046 zapisuje stopu příkazem B4h (WRITE SECTOR multi)
- * a hned po přenosu každého sektoru čte stav: bez BUSY hlásí chybu. Za
- * posledním sektorem stopy skutečný WD279x hledá další sektor (BUSY) a Disk
- * BASIC ho ukončí Force Interruptem. Emulace dřív dala hned RNF bez BUSY
- * a SAVE přes víc stop končil "Unformat error".
+ * Postup jako MZ-800 disk BASIC při SAVE: zápis od sektoru 15 multi-blokovým
+ * příkazem (zde B4h: WRITE SECTOR, m = 1), po každém sektoru čtení STATUS. Po sektoru 16
+ * (poslední ve stopě) další sektor neexistuje: první čtení STATUS musí
+ * vrátit BUSY + RNF (11h), další 00h; trvalé RNF bez BUSY (10h) Disk BASIC
+ * vykládal jako chybu a SAVE přes víc stop končil FD1:Unformat error.
+ * Ověřuje i to, že obě data sektorů jsou v obrazu a Sector zůstal na 16.
  */
 void test_wd279x_write_multi_end_of_track ( void ) {
     TEST_ASSERT_TRUE ( wt_prepare_drive ( ) );
     st_HANDLER *h = &s_drives[0].handler;
 
-    s_chip.regSECTOR = 16;                     /* poslední sektor stopy (16 x 256 B) */
-    uint8_t b = 0xB4;                          /* WRITE SECTOR multi jako Disk BASIC */
-    wd279x_write_byte ( &s_chip, FDCPORT_CMDSTS, &b );
-    uint8_t st = 0;
-    wd279x_read_byte ( &s_chip, FDCPORT_CMDSTS, &st );
-    TEST_ASSERT_EQUAL_HEX8 ( WDST_BUSY | WDST_T2_DRQ, st & ( WDST_BUSY | WDST_T2_DRQ ) );
+    s_chip.regSECTOR = 15;
+    uint8_t cmd = 0xB4;
+    wd279x_write_byte ( &s_chip, FDCPORT_CMDSTS, &cmd );
+    TEST_ASSERT_EQUAL_HEX8 ( WDST_BUSY | WDST_T2_DRQ, wm_status ( ) );
 
-    uint16_t i;
-    for ( i = 0; i < 256; i++ ) {
-        b = 0x5A;
-        wd279x_write_byte ( &s_chip, FDCPORT_DATA, &b );
-    }
+    /* Sektor 15: po zápisu přechod na sektor 16 (nejdřív BUSY, pak BUSY+DRQ). */
+    wm_write_sector_data ( 0x15 );
+    TEST_ASSERT_EQUAL_HEX8 ( WDST_BUSY, wm_status ( ) );
+    TEST_ASSERT_EQUAL_HEX8 ( WDST_BUSY | WDST_T2_DRQ, wm_status ( ) );
+    TEST_ASSERT_EQUAL_UINT8 ( 16, s_chip.regSECTOR );
 
-    wd279x_read_byte ( &s_chip, FDCPORT_CMDSTS, &st );
-    TEST_ASSERT_EQUAL_HEX8_MESSAGE ( WDST_BUSY, st & WDST_BUSY, "BUSY right after the last sector of the track" );
-    wd279x_read_byte ( &s_chip, FDCPORT_CMDSTS, &st );
-    TEST_ASSERT_EQUAL_HEX8_MESSAGE ( 0x00, st, "then the command has ended" );
+    /* Sektor 16: konec stopy - přechodný RNF. */
+    wm_write_sector_data ( 0x16 );
+    TEST_ASSERT_EQUAL_HEX8 ( WDST_BUSY | WDST_T2_RNF, wm_status ( ) );
+    TEST_ASSERT_EQUAL_HEX8 ( 0x00, wm_status ( ) );
+    TEST_ASSERT_EQUAL_HEX8 ( 0x00, wm_status ( ) );
     TEST_ASSERT_EQUAL_UINT8 ( 16, s_chip.regSECTOR );
 
     uint8_t data[256];
-    memset ( data, 0, sizeof ( data ) );
+    uint16_t b;
+    TEST_ASSERT_EQUAL_INT ( EXIT_SUCCESS, dsk_read_sector ( h, 0, 15, data ) );
+    for ( b = 0; b < 256; b++ ) TEST_ASSERT_EQUAL_HEX8 ( 0x15, data[b] );
     TEST_ASSERT_EQUAL_INT ( EXIT_SUCCESS, dsk_read_sector ( h, 0, 16, data ) );
-    for ( i = 0; i < 256; i++ ) {
-        TEST_ASSERT_EQUAL_HEX8 ( 0x5A, data[i] );
-    }
+    for ( b = 0; b < 256; b++ ) TEST_ASSERT_EQUAL_HEX8 ( 0x16, data[b] );
+
+    /* Force Interrupt (D0h) jako Disk BASIC po konci stopy. */
+    cmd = 0xD0;
+    wd279x_write_byte ( &s_chip, FDCPORT_CMDSTS, &cmd );
+    TEST_ASSERT_EQUAL_UINT8 ( 0, s_chip.pending_rnf_end );
 }
 
 
@@ -446,7 +467,6 @@ int main ( int argc, char *argv[] )
     RUN_TEST ( test_wd279x_write_track_512 );
     RUN_TEST ( test_wd279x_write_track_1024 );
     RUN_TEST ( test_wd279x_write_track_invalid_size_code );
-
     RUN_TEST ( test_wd279x_write_multi_end_of_track );
 
     int result = UNITY_END ( );
