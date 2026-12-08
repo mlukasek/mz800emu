@@ -49,6 +49,9 @@
 #ifndef UNICARD_FW_DISABLE_UC3_026
 #include "fw/uc3_026/uc3_026.h"
 #endif
+#ifndef UNICARD_FW_DISABLE_UC3_038
+#include "fw/uc3_038/uc3_038.h"
+#endif
 
 
 /**
@@ -63,6 +66,9 @@ static const st_UNICARD_FW_DESC * const g_unicard_fw_table[] = {
 #endif
 #ifndef UNICARD_FW_DISABLE_UC3_026
     &g_unicard_fw_uc3_026,
+#endif
+#ifndef UNICARD_FW_DISABLE_UC3_038
+    &g_unicard_fw_uc3_038,     /* až za 0.37 a 0.26: starý kód nemá (legacy_code -1) */
 #endif
     NULL
 };
