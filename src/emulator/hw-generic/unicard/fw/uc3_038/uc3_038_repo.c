@@ -68,6 +68,8 @@
 #include "unicard/unicard_ff.h"
 #include "fdc/fdc_fileid.h"
 #include "ramdisk/ramdisk.h"
+#include "devbus/devbus.h"
+#include "mzarch/mzarch.h"
 #include "gdg/gdg.h"
 #include "gdg/gdgclk.h"
 #include "uc3_038_repo.h"
@@ -3479,6 +3481,51 @@ static void after_access ( void ) {
 
 
 /* ------------------------------------------------------------------------
+ * Čekací stavy karty
+ * ------------------------------------------------------------------------ */
+
+/**
+ * @name Čekací stavy karty (T na jeden přístup na porty 50h až 53h)
+ *
+ * Karta drží Z80 ve WAIT, dokud přístup neobslouží (/EXWAIT, interrupt.c).
+ * Rychlou cestu obslouží firmware přímo v přerušení sběrnice (zápis STSR
+ * a GDGSYNC na 50h, RKEY, čtení dat otevřeného souboru bez převodu
+ * SharpASCII: emu_MZFREPO_read_interrupt), ostatní čeká na jeho hlavní
+ * smyčku (čtení stavu, příkazy a jejich parametry, zápis dat, výstup
+ * příkazů, adresář, GETCONFIG, zrcadla 52h a 53h). Hlavní smyčka je průměr
+ * při kartě v klidu; delší práce příkazů (OPEN, CLOSE se zápisem, MOUNT,
+ * stránka 4 KB ze SD) se nepočítá.
+ *
+ * Změřeno 2026-12-08 programem IOWAIT Unicard Manageru 3.0 (UC-UniMgr
+ * `src/test/iowait.asm`: 65 536 přístupů hned za sebou proti neobsazenému
+ * portu 13h, čítač 8253 z HSYNC) na Unicard mk3b (F429) s firmwarem 0.38b2
+ * (`martin_038` `73edc2c`) v MZ-800 PAL. Čtení souboru modulem busload
+ * (fw 0.38b1, 2026-11-24: INIR 27,2 T na bajt proti 23,2 T emulátoru bez
+ * karty).
+ * @{
+ */
+#define UC3_038_WAIT_STATUS_READ    29      /**< Čtení stavu 50h (hlavní smyčka): 28,8 T. */
+#define UC3_038_WAIT_DATA_READ      35      /**< Čtení dat 51h hlavní smyčkou (výstup příkazu): 34,5 T. */
+#define UC3_038_WAIT_FAST_READ      4       /**< Čtení souboru a RKEY v přerušení: 4,0 T (busload). */
+#define UC3_038_WAIT_FAST_WRITE     3       /**< Zápis STSR, GDGSYNC a RKEY v přerušení: 3,0 T. */
+#define UC3_038_WAIT_WRITE          23      /**< Zápis hlavní smyčkou (příkaz, data): 23,4 T. */
+/** @} */
+
+
+/**
+ * @brief Prodlouží aktuální cyklus CPU o čekací stavy karty (vzor mz700_devbus_cpu_wait(): MZ-800 adaptér
+ * devbus pro devbus_cpu_wait() nemá). Přístup debuggeru (MCP io_read, port v breakpointu) neběží v cyklu CPU: nic.
+ * @param tstates Takty.
+ */
+static void card_wait ( unsigned tstates ) {
+    if ( devbus_access_is_debugger ( ) || ( g_mzarch_main.cpu == NULL ) ) return;
+    z80_add_wait_states ( g_mzarch_main.cpu, (int) tstates );
+    uint64_t sum = (uint64_t) g_mzarch_main.instruction_wait_tstates + tstates;
+    g_mzarch_main.instruction_wait_tstates = ( sum > 0xFFFFFFFFu ) ? 0xFFFFFFFFu : (uint32_t) sum;
+}
+
+
+/* ------------------------------------------------------------------------
  * Rozhraní modulu
  * ------------------------------------------------------------------------ */
 
@@ -3487,13 +3534,16 @@ void uc3_038_repo_write_ex ( en_UNICARD_FW_ADDR addr, uint8_t data, uint8_t addr
     /* interrupt.c iowrEMU: RKEY jen na 50h, jinak každý zápis ohlášení ruší */
     if ( ( addr == UNICARD_FW_ADDR_CMD ) && ( data == UC_RKEY ) ) {
         rkey_req = 1;
+        card_wait ( UC3_038_WAIT_FAST_WRITE );
         return;
     }
     rkey_req = 0;
     /* STSR a GDGSYNC na 50h rovnou v přerušení: tam se čte A8-A15 (EMU_high) */
-    if ( ( addr == UNICARD_FW_ADDR_CMD ) && ( ( data & 0xF7 ) == 0x03 ) ) s_emu_high = addr_hi;
+    int fast = ( addr == UNICARD_FW_ADDR_CMD ) && ( ( data & 0xF7 ) == 0x03 );
+    if ( fast ) s_emu_high = addr_hi;
     emu_MZFREPO_write ( (int) addr, data );
     after_access ( );
+    card_wait ( fast ? UC3_038_WAIT_FAST_WRITE : UC3_038_WAIT_WRITE );
 }
 
 
@@ -3515,16 +3565,20 @@ uint8_t uc3_038_repo_read ( en_UNICARD_FW_ADDR addr ) {
                 v = rkey_buf[r & ( RKEY_N - 1 )];
                 rkey_r = (uint8_t) ( r + 1 );
             }
+            card_wait ( UC3_038_WAIT_FAST_READ );
             return v;
         }
         if ( emu_MZFREPO_read_interrupt ( &v ) ) {
             after_access ( );
+            card_wait ( UC3_038_WAIT_FAST_READ );
             return v;
         }
     }
     v = emu_MZFREPO_read ( (int) addr );
     s_slow_last = v;
     after_access ( );
+    card_wait ( ( ( addr == UNICARD_FW_ADDR_CMD ) || ( addr == UNICARD_FW_ADDR_CMD_MIRROR ) )
+                      ? UC3_038_WAIT_STATUS_READ : UC3_038_WAIT_DATA_READ );
     return v;
 }
 
