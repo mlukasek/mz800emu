@@ -997,6 +997,20 @@ if(Python3_FOUND)
         LABELS  "e2e;mcp;pipe;unicard"
         TIMEOUT 300
     )
+    # Svazek ftp: firmwaru uc3-0.38 (klient FTP, emu_FTPC.c martin_038) proti
+    # malému serveru FTP na 127.0.0.1 (unicard_ftp_server.py z UC-UniMgr):
+    # výpis serverů a adresáře, OPEN, COPY oběma směry, STAT, MKDIR, RENAME,
+    # UNLINK (adresář RMD), odmítnuté přihlášení (7/8). Režim offline.
+    add_test(
+        NAME    mcp_unicard_038_ftp
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_unicard_038_ftp.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_unicard_038_ftp PROPERTIES
+        LABELS  "e2e;mcp;pipe;unicard"
+        TIMEOUT 300
+    )
     # CLI volby disketových mechanik --fdd, --fdd<N>, --fdd-readonly:
     # vložení do FDC0 i FDC1, nahrazení disku z INI, zápis cesty do INI,
     # read-only jen pro běh; chyby voleb (kód 1) a chyby při inicializaci
