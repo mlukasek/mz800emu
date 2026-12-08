@@ -48,6 +48,13 @@ mz_add_test(unicard_uc3_037
     LABELS   "emu;peripherals;unicard"
 )
 
+# Interpret Cortex-M4 pro OpenCPU Unicard (uc3-0.38): program z tests/data/armcm4 (armcc) proti hostiteli.
+mz_add_test(armcm4
+    TYPE     EMU
+    SOURCES  test_armcm4.c
+    LABELS   "emu;peripherals;unicard"
+)
+
 # ROM Disk (romdisk.h, plán R1) přes obsluhu portů MZ-800: čtení, REWIND,
 # zápis bez účinku, báze 0F8h a 0A8h, kolize s MZ-1R18, stav Unicard.
 mz_add_test(romdisk

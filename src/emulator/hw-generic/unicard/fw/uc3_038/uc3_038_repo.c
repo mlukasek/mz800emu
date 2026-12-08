@@ -75,6 +75,7 @@
 #include "uc3_038_repo.h"
 #include "uc3_038_net.h"
 #include "uc3_038_srom.h"
+#include "uc3_038_opencpu.h"
 
 
 /* ------------------------------------------------------------------------
@@ -433,7 +434,7 @@ static uint8_t rkey_req;    /**< RKEY zapsán: příští čtení dat (51h) je d
  */
 static uint8_t s_slow_last;
 
-/* OpenCPU (opencpu.c) na F429: SRAM3 jako paměť, kód ARM se nespouští. */
+/* OpenCPU (opencpu.c) na F429: SRAM3 jako paměť; kód ARM běží v interpretu Cortex-M4 (uc3_038_opencpu.c). */
 static uint8_t s_sram3[OPENCPU_END - OPENCPU_BASE];
 static uint32_t s_cpu_rw_addr;
 
@@ -2725,9 +2726,13 @@ static void do_cmdCPU ( uint8_t cmd_phase ) {
         }
         opencpu_done ( ok );
     } else {
-        /* CPUCALL. Odchylka (R2): kód ARM v SRAM3 se nespouští; příkaz je hned
-         * hotový (na kartě čtení 51h vrací CDh, dokud kód běží). */
-        opencpu_done ( opencpu_addr_ok ( a ) );
+        /* CPUCALL: kód ARM v SRAM3 běží v interpretu Cortex-M4 podél emulovaného
+         * času (uc3_038_opencpu.c); dokud běží, čtení 51h vrací CDh a přístupy,
+         * které obsluhuje hlavní smyčka, čekají na jeho konec (uc3_038_repo_read,
+         * uc3_038_repo_write_ex) */
+        int ok = opencpu_addr_ok ( a );
+        if ( ok ) uc3_038_opencpu_call ( a );
+        opencpu_done ( ok );
     }
 }
 
@@ -3531,6 +3536,9 @@ static void card_wait ( unsigned tstates ) {
 
 void uc3_038_repo_write_ex ( en_UNICARD_FW_ADDR addr, uint8_t data, uint8_t addr_hi ) {
     copy_catch_up ( );
+    /* OpenCPU: hlavní smyčka běží kód ARM, co obsluhuje, čeká na jeho konec; čas z doby před tímto zápisem:
+     * poslední bajt CDh kód spustí, až ho hlavní smyčka převezme (a pustí WAIT), Z80 mezitím jede dál */
+    uint32_t busy = uc3_038_opencpu_busy_cpu ( );
     /* interrupt.c iowrEMU: RKEY jen na 50h, jinak každý zápis ohlášení ruší */
     if ( ( addr == UNICARD_FW_ADDR_CMD ) && ( data == UC_RKEY ) ) {
         rkey_req = 1;
@@ -3543,7 +3551,7 @@ void uc3_038_repo_write_ex ( en_UNICARD_FW_ADDR addr, uint8_t data, uint8_t addr
     if ( fast ) s_emu_high = addr_hi;
     emu_MZFREPO_write ( (int) addr, data );
     after_access ( );
-    card_wait ( fast ? UC3_038_WAIT_FAST_WRITE : UC3_038_WAIT_WRITE );
+    card_wait ( fast ? UC3_038_WAIT_FAST_WRITE : UC3_038_WAIT_WRITE + busy );
 }
 
 
@@ -3555,6 +3563,13 @@ void uc3_038_repo_write ( en_UNICARD_FW_ADDR addr, uint8_t data ) {
 uint8_t uc3_038_repo_read ( en_UNICARD_FW_ADDR addr ) {
     uint8_t v;
     copy_catch_up ( );
+    /* OpenCPU: dokud kód ARM běží, přerušení sběrnice čte z 51h CDh (emu_MZFREPO_read_interrupt) a hlavní
+     * smyčka nic jiného neobslouží: ostatní čeká na jeho konec */
+    if ( ( addr == UNICARD_FW_ADDR_DATA ) && uc3_038_opencpu_busy ( ) ) {
+        card_wait ( UC3_038_WAIT_FAST_READ );
+        return 0xCD;
+    }
+    uint32_t busy = uc3_038_opencpu_busy_cpu ( );
     if ( addr == UNICARD_FW_ADDR_DATA ) {
         /* interrupt.c iordEMU: RKEY a rychlé čtení souboru jen na 51h */
         if ( rkey_req ) {
@@ -3577,8 +3592,8 @@ uint8_t uc3_038_repo_read ( en_UNICARD_FW_ADDR addr ) {
     v = emu_MZFREPO_read ( (int) addr );
     s_slow_last = v;
     after_access ( );
-    card_wait ( ( ( addr == UNICARD_FW_ADDR_CMD ) || ( addr == UNICARD_FW_ADDR_CMD_MIRROR ) )
-                      ? UC3_038_WAIT_STATUS_READ : UC3_038_WAIT_DATA_READ );
+    card_wait ( ( ( ( addr == UNICARD_FW_ADDR_CMD ) || ( addr == UNICARD_FW_ADDR_CMD_MIRROR ) )
+                  ? UC3_038_WAIT_STATUS_READ : UC3_038_WAIT_DATA_READ ) + busy );
     return v;
 }
 
@@ -3652,6 +3667,8 @@ static void repo_power_on_init ( void ) {
     s_cpu_rw_addr = 0;
     /* [neověřeno] obsah SRAM3 po zapnutí: nuly */
     memset ( s_sram3, 0, sizeof ( s_sram3 ) );
+    uc3_038_opencpu_bind ( s_sram3 );
+    uc3_038_opencpu_reset ( );
     g_copy_len = 0;
     g_cloud_op = 0;
     g_cloud_dir = 0;
@@ -3704,6 +3721,11 @@ void uc3_038_repo_mz_reset ( void ) {
     copy_catch_up ( );
     rkey_r = rkey_w;
     rkey_req = 0;
+    /* OpenCPU: po resetu si SRAM3 bere zpátky cache RAM disku (emu_RAMDISC_reset), kód z MZ v ní nezůstane;
+     * rozběhnutý kód skončí */
+    uc3_038_opencpu_drop ( );
+    uc3_038_opencpu_reset ( );
+    memset ( s_sram3, 0, sizeof ( s_sram3 ) );
     uc3_038_net_mz_reset ( );
 }
 
@@ -4039,6 +4061,8 @@ int uc3_038_repo_state_load ( st_UNICARD_STATE_R *r ) {
         memset ( s_sram3, 0, sizeof ( s_sram3 ) );
     }
     s_cpu_rw_addr = unicard_state_get_u32 ( r );
+    uc3_038_opencpu_bind ( s_sram3 );
+    uc3_038_opencpu_drop ( );    /* stav rozběhnutého kódu ARM se neukládá */
     s_rtc_offset_s = (gint64) unicard_state_get_u64 ( r );
     s_sd_ready = unicard_state_get_u8 ( r );
     s_units.fdc_owned = unicard_state_get_u8 ( r ) & 0x0F;
