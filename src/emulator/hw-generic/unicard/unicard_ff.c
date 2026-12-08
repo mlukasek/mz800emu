@@ -66,6 +66,17 @@
 #define _XOPEN_SOURCE 700
 #endif
 
+#if defined(_WIN32) && !defined(_WIN32_WINNT)
+/**
+ * @brief FILE_ID_INFO a GetFileInformationByHandleEx(FileIdInfo) (ff_host_id()) jsou od Windows 8.
+ *
+ * MSYS2 MINGW64 (msvcrt) má ve výchozím stavu _WIN32_WINNT 0x601 (Windows 7, _mingw.h) a struktura
+ * pak není deklarovaná (chyba překladu); UCRT64 má 0xA00. Jen pro tento soubor, před první hlavičkou;
+ * definované zvenku se nemění.
+ */
+#define _WIN32_WINNT 0x0602
+#endif
+
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
