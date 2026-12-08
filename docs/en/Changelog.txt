@@ -1,3 +1,7 @@
+	- Unicard MZ-800 - new firmware uc3 (v0.38), the test build 0.38b2 of the Unicard mk3b (unicard-mk3b martin_038 73edc2c; HW & Devices > Unicard > Firmware, INI [UNICARD] firmware = uc3-0.38): the module of 0.37 with the changes of 0.38: the volume ftp: (an FTP client, the servers in /unicard/ftp.cfg; FILELIST, READDIR, OPEN, COPY both ways, MKDIR, UNLINK, RENAME, STAT in the background; INFO flag 0200h, LISTVOL ftp:, error 7/8 for a refused login), the guard of mounted disk images (UNLINK, RENAME, OPEN for writing, COPY and a download over the image of the card's RAM disk, floppy or Quick Disk = error 6 with FRESULT 16 FR_LOCKED), the stricter checks of a download from cloud:, REVD 0.38 and INFO bytes 10-11 'b' 2. Its wait states are modelled as measured on the card with fw 0.38b2 (status read 29 T, data read 35, file read and RKEY 4, STSR, GDGSYNC and RKEY write 3, other writes 23) and OpenCPU runs the ARM code from the MZ in a Cortex-M4 interpreter (armcm4.c) along the emulated time at the speed measured on the card (UniDoom runs). Tests mcp_unicard_038_guard, mcp_unicard_038_ftp and armcm4.
+
+	- Build - unicard_ff.c builds in MSYS2 MINGW64 too (FILE_ID_INFO needs _WIN32_WINNT 0x0602, MINGW64 defaults to 0x601).
+
 	
 	
 	2026-12-08 - Released version 2.0.8

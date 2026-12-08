@@ -16,11 +16,12 @@ skutečné karty liší, je v oddílu [Rozdíly proti skutečné kartě](#rozdí
 | uc1 (rev.60) | MZ-800 (výchozí) | V2.4 | z Quick Disku (RESET a Q) |
 | uc3 (v0.37) | MZ-800 | V2.11b | z Quick Disku (RESET a Q); s ROM diskem ve stavu **Unicard** zavaděčem karty po resetu jako skutečná karta |
 | uc3 (v0.26) | MZ-700, MZ-1500 | V2.11b | z Quick Disku (RESET a Q) |
+| uc3 (v0.38) | MZ-800 | V2.11b | jako 0.37 (oddíl [Firmware 0.38](#firmware-038-testovací-sestavení-038b2)) |
 
 Firmware se volí v menu **HW & Devices > Unicard > Firmware: ...** (na
 MZ-700 a MZ-1500 je jen jeden, volba tam není). Přepnutí kartu odpojí
 a znovu připojí. V INI je volba v sekci `[UNICARD]`, klíč `firmware`
-(`uc1-rev60`, `uc3-0.37`, `uc3-0.26`). Starší INI s klíčem `fw_version`
+(`uc1-rev60`, `uc3-0.37`, `uc3-0.26`, `uc3-0.38`). Starší INI s klíčem `fw_version`
 (0 = uc1, 1 = uc3) se načte dál; na MZ-800 znamená `fw_version = 1`
 firmware 0.37.
 
@@ -32,6 +33,49 @@ který příkaz MOUNT vloží do mechaniky FDD, nezmění nastavení mechaniky
 a po odpojení karty se do mechaniky vrátí obraz uživatele (jako u 0.37
 a 0.26, viz níže; s Read-only SD zůstanou zápisy programu jen v paměti).
 Chování 2.0.7 u rezervy vrátí `sd_min_free_mb = 0`.
+
+## Firmware 0.38 (testovací sestavení 0.38b2)
+
+Firmware uc3 (v0.38) je testovací sestavení 0.38b2 karty Unicard mk3b pro
+MZ-800 (unicard-mk3b, větev `martin_038`, commit `73edc2c`: 0.38b2 s pojistkou
+připojených obrazů a opravou MOUNT), zatím nevydané. Je to modul 0.37 se
+změnami 0.38; co tato stránka říká o 0.37, platí i pro něj, pokud tady není
+jinak.
+
+- **Svazek `ftp:`** (klient FTP): servery jsou sekce `/unicard/ftp.cfg`, každá
+  s `HOST`, `PORT` (výchozí 21), `USER` (výchozí `anonymous`) a `PASS`. Cesty
+  jsou `ftp:/server/cesta`, `ftp:/` je seznam serverů. FILELIST a READDIR
+  (LIST v unixovém i DOS tvaru), OPEN pro čtení (stažení do
+  `/unicard/cloud.tmp`), COPY z `ftp:` na kartu SD i zpět, MKDIR, UNLINK
+  (adresář přes RMD), RENAME na jednom serveru a STAT (z čerstvého výpisu
+  nadřazeného adresáře) běží na pozadí jako u cloudu (stav bit 6, průběh
+  v bajtu 2). Chyby jsou chyba 7 s kódem cloudu v bajtu 3 a navíc 8 = server
+  odmítl přihlášení. Pasivní režim (EPSV, jinak PASV na adresu řídicího
+  spojení), TYPE I; každý požadavek se přihlásí, udělá jednu věc a skončí.
+  INFO má příznak 0200h, LISTVOL vrátí `ftp:`, když `ftp.cfg` má server a síť
+  je nahoře. Najednou běží jen jeden požadavek cloudu nebo FTP. Server musí
+  povolit pravidla sítě (oddíl Síť).
+- **Připojené obrazy disků jsou chráněné:** UNLINK, RENAME, OPEN pro zápis,
+  COPY přes něj a stažení z `cloud:` nebo `ftp:` do souboru, který karta drží
+  jako obraz svého RAM disku, diskety nebo Quick Disku, skončí chybou 6
+  s FRESULT 16 (FR_LOCKED); číst ho jde. Soubor se pozná podle identity,
+  takže sedí jakýkoli zápis cesty.
+- **Stažení z `cloud:` se kontroluje přísněji:** tělo chunked za Content-Length
+  musí skončit tam, kam ukazuje délka, stažení bez délky je chyba kromě MZF,
+  nedokončený výpis je chyba (7/7).
+- REVD je 0.38, INFO bajty 10 a 11 jsou `b` a 2 (testovací sestavení).
+- **Čekací stavy karty se modelují** (na rozdíl od ostatních firmwarů), jak
+  byly změřené na kartě s firmwarem 0.38b2 (program IOWAIT Unicard Manageru
+  3.0): čtení stavu 29 T, čtení dat přes hlavní smyčku karty 35 T, čtení
+  otevřeného souboru a RKEY 4 T, zápis STSR, GDGSYNC a RKEY 3 T, ostatní
+  zápisy 23 T.
+- **OpenCPU kód spustí:** CDh spustí kód ARM, který MZ zapsal do SRAM3,
+  v interpretu Cortex-M4 podél emulovaného času rychlostí změřenou na kartě
+  (efektivně 56 MHz, rozběh 0,1 ms). Dokud běží, čte port 51h CDh a co
+  obsluhuje hlavní smyčka karty, čeká na jeho konec. Kód vidí kopii VRAM karty
+  (adresa ve vektorové tabulce na 08008228h) na VRAM emulátoru a SVC 0 (bod).
+  Kód, který nezachová r4-r11, s16-s31 a SP nebo sáhne do paměti, kterou karta
+  nemá, se ohlásí na stderr (karta by zamrzla nebo spadla).
 
 ## Karta SD
 
@@ -515,7 +559,8 @@ Viz [mcp-server/tools-overview.md](../mcp-server/tools-overview.md).
 
 Všechny firmwary:
 
-- Čekací stavy karty (/WAIT) se nemodelují, příkazy jsou hotové hned.
+- Čekací stavy karty (/WAIT) se nemodelují (kromě 0.38), příkazy jsou hotové
+  hned.
 - Časy, atributy a volné místo jsou z disku počítače; volné místo je
   zmenšené o rezervu `sd_min_free_mb`.
 - Při odpojení karty a ukončení emulátoru se rozpracovaný zápis do souboru
@@ -597,6 +642,17 @@ Firmware 0.37:
   plní nástroj MCP `emu_unicard_rkey` (viz MCP): za běhu na hranici snímku
   emulace, v pauze tam, kde emulace stojí (skutečná karta kódy přijme
   kdykoli).
+
+Firmware 0.38 (a co platí pro 0.37):
+
+- Čekací stavy karty se modelují po přístupech podle měření (oddíl
+  Firmware 0.38); delší práce příkazu (OPEN, CLOSE se zápisem, MOUNT, stránka
+  4 KB z karty SD) ne.
+- Pojistka připojených obrazů nepočítá obrazy EMM a SASI (emulátor je nemá).
+- OpenCPU: běžící volání není ve snapshotu ani v historii kroku zpět
+  (načtený stav ho zahodí); reset MZ smaže SRAM3 (na kartě si ji bere zpět
+  cache RAM disku).
+- `ftp:` jde přes síť počítače (oddíl Síť); stažení jde přes buffer 4 KB.
 
 Firmware 0.26:
 

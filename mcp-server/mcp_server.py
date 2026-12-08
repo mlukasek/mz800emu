@@ -6488,7 +6488,7 @@ async def emu_settings_set(key: str, value: str) -> str:
                                      UNICARD); not while an input replay
                                      is recorded or played
         UNICARD/fdc_hide_empty     - bool (default false): firmware
-                                     uc3-0.37 hides an empty floppy drive
+                                     uc3-0.37 (and uc3-0.38) hides an empty floppy drive
                                      A of the managed FDC (and drive A
                                      with unicard/fd0disabled.cfg on the
                                      SD) from the IPL like the real card,
@@ -6854,7 +6854,7 @@ async def emu_unicard_rkey(codes: list[NumInt] | None = None, clear: bool = Fals
     command (write 9Ch to port 50h, read port 51h; 00h = queue empty). The
     MZ keyboard itself is not affected: programs that read only the keyboard
     (games) do not see these keys. This tool does what the shell does. Only
-    firmware uc3-0.37 has the queue (64 codes); codes that do not fit are
+    firmware uc3-0.37 and uc3-0.38 have the queue (64 codes); codes that do not fit are
     not taken (``added`` < ``requested``). A reset of the MZ empties the
     queue. The codes are the program's own key codes (the card passes them
     unchanged).

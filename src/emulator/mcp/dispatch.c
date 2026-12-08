@@ -28871,7 +28871,7 @@ static en_MCP_DISPATCH_RESULT _unicard_rkey_submit(int64_t req_id, en_DBGAPI_CMD
         const char *msg = (cmd == DBGAPI_CMD_UNICARD_RKEY_STATUS) ? "unicard_rkey_status failed"
                                                                   : "unicard_rkey failed";
         if (p->status == -1) msg = "Unicard is not connected (emu_periph_attach kind=unicard)";
-        else if (p->status == -2) msg = "The Unicard firmware has no remote key queue (RKEY is in uc3-0.37 only)";
+        else if (p->status == -2) msg = "The Unicard firmware has no remote key queue (RKEY is in uc3-0.37 and uc3-0.38 only)";
         en_MCP_DISPATCH_RESULT out = _err_response(req_id, msg, MCP_DISPATCH_EMU_ERROR, out_response);
         g_free(p);
         return out;

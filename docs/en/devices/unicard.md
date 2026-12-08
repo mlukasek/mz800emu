@@ -18,12 +18,13 @@ their bugs; what differs from the real card is in the section
 | uc1 (rev.60) | MZ-800 (default) | V2.4 | from the Quick Disk (RESET and Q) |
 | uc3 (v0.37) | MZ-800 | V2.11b | from the Quick Disk (RESET and Q); with the ROM Disk in the **Unicard** state the card's loader after a reset, as on the real card |
 | uc3 (v0.26) | MZ-700, MZ-1500 | V2.11b | from the Quick Disk (RESET and Q) |
+| uc3 (v0.38) | MZ-800 | V2.11b | as 0.37 (section [Firmware 0.38](#firmware-038-the-test-build-038b2)) |
 
 The firmware is selected in the menu **HW & Devices > Unicard > Firmware:
 ...** (the MZ-700 and MZ-1500 have only one, so the choice is not there).
 Switching disconnects and reconnects the card. In the INI the choice is in
 the section `[UNICARD]`, key `firmware` (`uc1-rev60`, `uc3-0.37`,
-`uc3-0.26`). An older INI with the key `fw_version` (0 = uc1, 1 = uc3) still
+`uc3-0.26`, `uc3-0.38`). An older INI with the key `fw_version` (0 = uc1, 1 = uc3) still
 loads; on the MZ-800 `fw_version = 1` means firmware 0.37.
 
 Firmware uc1 behaves differently from version 2.0.7 in three points: the
@@ -35,6 +36,51 @@ FDD drive does not change the drive's settings and disconnecting the card
 gives the drive back the user's image (as with 0.37 and 0.26, see below;
 with Read-only SD the program's writes stay only in memory).
 `sd_min_free_mb = 0` gives the 2.0.7 behaviour of the reserve.
+
+## Firmware 0.38 (the test build 0.38b2)
+
+Firmware uc3 (v0.38) is the test build 0.38b2 of the Unicard mk3b for the
+MZ-800 (unicard-mk3b, branch `martin_038`, commit `73edc2c`: 0.38b2 with the
+guard of mounted images and the MOUNT fix), not yet released. It is the
+module of 0.37 with the changes of 0.38; everything this page says about
+0.37 holds for it too, unless said here.
+
+- **The volume `ftp:`** (an FTP client): the servers are the sections of
+  `/unicard/ftp.cfg`, each with `HOST`, `PORT` (default 21), `USER` (default
+  `anonymous`) and `PASS`. Paths are `ftp:/server/path`, `ftp:/` lists the
+  servers. FILELIST and READDIR (LIST in the Unix and DOS form), OPEN for
+  reading (downloaded into `/unicard/cloud.tmp`), COPY from `ftp:` to the SD
+  card and back, MKDIR, UNLINK (a directory by RMD), RENAME on one server and
+  STAT (from a fresh listing of the parent directory) run in the background as
+  the cloud's (status bit 6, the progress in byte 2). Errors are error 7 with
+  the code of the cloud in byte 3, plus 8 = the server refused the login.
+  Passive mode (EPSV, else PASV to the address of the control connection),
+  TYPE I; every request logs in, does one thing and quits. INFO has the flag
+  0200h, LISTVOL lists `ftp:` when `ftp.cfg` has a server and the network is
+  up. One request of the cloud or FTP runs at a time. The server must be
+  allowed by the network rules (section Network).
+- **Mounted disk images are guarded:** UNLINK, RENAME, OPEN for writing, COPY
+  over it and a download from `cloud:` or `ftp:` into a file the card holds as
+  the image of its RAM disk, floppy or Quick Disk end with error 6 and FRESULT
+  16 (FR_LOCKED); reading it works. The file is known by its identity, so any
+  spelling of the path matches.
+- **A download from `cloud:` is checked more strictly:** a chunked body behind
+  Content-Length must end where the length says, a download without a length
+  is an error except an MZF, an unfinished listing is an error (7/7).
+- REVD is 0.38, INFO bytes 10 and 11 are `b` and 2 (the test build).
+- **The card's wait states are modelled** (unlike the other firmware), as
+  measured on the card with the firmware 0.38b2 (the IOWAIT program of the
+  Unicard Manager 3.0): reading the status 29 T, reading data through the
+  card's main loop 35 T, reading an open file and RKEY 4 T, writing STSR,
+  GDGSYNC and RKEY 3 T, other writes 23 T.
+- **OpenCPU runs the code:** CDh runs the ARM code that the MZ wrote into
+  SRAM3 in an interpreter of the Cortex-M4, along the emulated time at the
+  speed measured on the card (56 MHz effective, 0.1 ms to start). While it
+  runs, port 51h reads CDh and what the card's main loop serves waits for its
+  end. The code sees the card's copy of the VRAM (the address in the vector
+  table at 08008228h) on the VRAM of the emulator and SVC 0 (a pixel). A code
+  that does not keep r4-r11, s16-s31 and SP or accesses memory the card does
+  not have is reported on stderr (the card would hang or crash).
 
 ## SD card
 
@@ -571,7 +617,8 @@ See [mcp-server/tools-overview.md](../mcp-server/tools-overview.md).
 
 All firmware:
 
-- The card's wait states (/WAIT) are not modelled; commands finish at once.
+- The card's wait states (/WAIT) are not modelled (except 0.38); commands
+  finish at once.
 - Times, attributes and free space come from the host's disk; the free
   space is reduced by the reserve `sd_min_free_mb`.
 - When the card disconnects and when the emulator exits, a write into a file
@@ -661,6 +708,19 @@ Firmware 0.37:
   is filled by the MCP tool `emu_unicard_rkey` (see MCP): while running at
   a frame boundary of the emulation, in a pause where the emulation stands
   (the real card takes the codes at any moment).
+
+Firmware 0.38 (and what is said for 0.37):
+
+- The card's wait states are modelled per access as measured (section
+  Firmware 0.38); the longer work of a command (OPEN, CLOSE with a write,
+  MOUNT, a page of 4 KB from the SD card) is not.
+- The guard of mounted images does not count the EMM and SASI images (the
+  emulator has none).
+- OpenCPU: a running call is not part of a snapshot or of the step-back
+  history (a loaded state drops it); a reset of the MZ clears SRAM3 (on the
+  card the cache of the RAM disk takes it back).
+- `ftp:` goes through the network of the computer (section Network); a
+  download goes through a buffer of 4 KB.
 
 Firmware 0.26:
 
