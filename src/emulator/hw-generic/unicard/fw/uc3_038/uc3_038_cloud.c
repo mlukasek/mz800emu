@@ -163,6 +163,7 @@ static struct {
     uint32_t content_len;       /**< Content-Length, LEN_UNKNOWN = neznámá. */
     uint32_t body_got;          /**< Bajty těla bez rámování chunked. */
     uint32_t raw_got;           /**< Bajty těla včetně rámování. */
+    uint32_t raw_end;           /**< fw 0.38: chunked, bajty těla včetně řádku velikosti posledního (prázdného) kusu. */
     uint8_t ch_st;              /**< CH_*. */
     uint32_t ch_left;           /**< Zbytek kusu. */
     uint8_t ch_digits;          /**< Číslice velikosti kusu. */
@@ -469,6 +470,11 @@ static int body ( const uint8_t *d, uint32_t n ) {
         if ( !s_cl.chunked && is_hex ( d[0] ) ) s_cl.chunked = 1;     /* chunked s Content-Length (api.mzpico.com) */
     }
     s_cl.raw_got += n;
+    /* fw 0.38: chunked za Content-Length (api.mzpico.com: délka celého těla chunked) nesmí být delší */
+    if ( s_cl.chunked && s_cl.content_len != LEN_UNKNOWN && s_cl.raw_got > s_cl.content_len ) {
+        finish ( UC3_038_CLOUD_ERR_INVALID );
+        return 0;
+    }
     if ( !s_cl.chunked ) {
         if ( s_cl.content_len != LEN_UNKNOWN && s_cl.body_got + n > s_cl.content_len ) n = s_cl.content_len - s_cl.body_got;
         if ( !body_data ( d, n ) ) {
@@ -504,6 +510,7 @@ static int body ( const uint8_t *d, uint32_t n ) {
                 i++;
                 if ( c == '\n' ) {
                     if ( !s_cl.ch_left ) {
+                        s_cl.raw_end = s_cl.raw_got - n + i;    /* fw 0.38 */
                         finish ( 0 );   /* poslední kus, trailery nás nezajímají */
                         return 0;
                     }
@@ -595,6 +602,12 @@ static void finish ( int res ) {
     if ( !res && s_cl.op == OP_LIST && s_cl.list_full ) res = UC3_038_CLOUD_ERR_TOO_LARGE;
     if ( !res && s_cl.op == OP_GET && s_cl.is_mzf && ( s_cl.body_got < 20 || s_cl.body_got < s_cl.expect_len ) ) res = UC3_038_CLOUD_ERR_INVALID;     /* neúplný MZF */
     if ( !res && s_cl.op == OP_GET && !s_cl.chunked && s_cl.content_len != LEN_UNKNOWN && s_cl.body_got < s_cl.content_len ) res = UC3_038_CLOUD_ERR_FAILED;
+    /* fw 0.38: formálně dobrý konec se špatným tělem (UC-UniMgr 2026-11-25: kopie na poruchové síti skončila
+     * v pořádku s rozbitým souborem): chunked za Content-Length končí tam, kam ukazuje délka (může následovat
+     * prázdný řádek); výpis je celý objekt JSON */
+    if ( !res && s_cl.op != OP_CHECK && s_cl.chunked && s_cl.content_len != LEN_UNKNOWN && s_cl.raw_end != s_cl.content_len
+         && s_cl.raw_end + 2 != s_cl.content_len ) res = UC3_038_CLOUD_ERR_INVALID;
+    if ( !res && s_cl.op == OP_LIST && s_cl.j_depth ) res = UC3_038_CLOUD_ERR_INVALID;
     s_cl.result = res;
     s_cl.st = ST_DONE;
 }
@@ -636,7 +649,9 @@ static void cloud_recv ( const uint8_t *c, uint32_t len ) {
 
 /** @brief cloud_recv s NULL: server zavřel spojení (Connection: close). */
 static void cloud_peer_closed ( void ) {
-    if ( s_cl.st == ST_BODY && !s_cl.chunked && s_cl.content_len == LEN_UNKNOWN ) finish ( 0 );     /* tělo do konce spojení */
+    /* tělo do konce spojení; fw 0.38: stažení bez délky jen u MZF (délku hlídá jeho hlavička) */
+    if ( s_cl.st == ST_BODY && !s_cl.chunked && s_cl.content_len == LEN_UNKNOWN )
+        finish ( ( OP_GET == s_cl.op && !s_cl.is_mzf ) ? UC3_038_CLOUD_ERR_INVALID : 0 );
     else finish ( UC3_038_CLOUD_ERR_FAILED );
     conn_close ( );
 }
@@ -719,6 +734,7 @@ static int start ( uint8_t o, const char *what, const char *path ) {
     s_cl.content_len = LEN_UNKNOWN;
     s_cl.body_got = 0;
     s_cl.raw_got = 0;
+    s_cl.raw_end = 0;
     s_cl.ch_st = CH_SIZE;
     s_cl.ch_left = 0;
     s_cl.ch_digits = 0;
@@ -973,6 +989,7 @@ void uc3_038_cloud_state_save ( GByteArray *out ) {
     unicard_state_put_u32 ( out, s_cl.content_len );
     unicard_state_put_u32 ( out, s_cl.body_got );
     unicard_state_put_u32 ( out, s_cl.raw_got );
+    unicard_state_put_u32 ( out, s_cl.raw_end );
     unicard_state_put_u8 ( out, s_cl.ch_st );
     unicard_state_put_u32 ( out, s_cl.ch_left );
     unicard_state_put_u8 ( out, s_cl.ch_digits );
@@ -1024,6 +1041,7 @@ void uc3_038_cloud_state_load ( st_UNICARD_STATE_R *r ) {
     s_cl.content_len = unicard_state_get_u32 ( r );
     s_cl.body_got = unicard_state_get_u32 ( r );
     s_cl.raw_got = unicard_state_get_u32 ( r );
+    s_cl.raw_end = unicard_state_get_u32 ( r );
     s_cl.ch_st = unicard_state_get_u8 ( r );
     s_cl.ch_left = unicard_state_get_u32 ( r );
     s_cl.ch_digits = unicard_state_get_u8 ( r );
