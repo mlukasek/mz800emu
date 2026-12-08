@@ -70,6 +70,7 @@
 #include "uc3_038_net.h"
 #include "uc3_038_net_int.h"
 #include "uc3_038_repo.h"
+#include "uc3_038_ftpc.h"
 
 
 /* ------------------------------------------------------------------------
@@ -642,6 +643,7 @@ static void netif_set_addr ( const uint8_t ip[4], const uint8_t mask[4], const u
         uc3_038_tcp_addr_changed ( old );
         uc3_038_netgame_addr_changed ( old );
         uc3_038_cloud_addr_changed ( old );
+        uc3_038_ftpc_addr_changed ( old );
     }
     memcpy ( s_net.netif_mask, mask, 4 );
     memcpy ( s_net.netif_gw, gw, 4 );
@@ -964,6 +966,7 @@ static void net_advance ( uint64_t now ) {
             uc3_038_tcp_slow_tick ( s_net.origin_ms + rel );
             uc3_038_netgame_slow_tick ( s_net.origin_ms + rel );
             uc3_038_cloud_slow_tick ( s_net.origin_ms + rel );
+            uc3_038_ftpc_slow_tick ( s_net.origin_ms + rel );
         }
         if ( ( rel % UC3_038_DHCP_FINE_MS ) == 0 ) dhcp_fine_tick ( );
     }
@@ -979,12 +982,14 @@ void uc3_038_net_sync ( void ) {
     uc3_038_tcp_verify ( check );
     uc3_038_netgame_verify ( check );
     uc3_038_cloud_verify ( check );
+    uc3_038_ftpc_verify ( check );
     uc3_038_dns_verify ( check );
     net_advance ( now );
     uc3_038_dns_tick ( now );
     /* ETH_POOL_event: emuNET_poll, emuCLOUD_poll, emu_ntp_poll */
     uc3_038_netgame_poll ( );
     uc3_038_cloud_poll ( );
+    uc3_038_ftpc_poll ( );          /* fw 0.38 emuFTPC_poll */
     ntp_poll ( );
     s_in_sync = 0;
 }
@@ -1010,6 +1015,7 @@ static void uc3_038_net_sink ( const st_UNICARD_NET_FACT *f, void *ctx ) {
             uc3_038_tcp_on_fact ( f );
             uc3_038_netgame_on_fact ( f );
             uc3_038_cloud_on_fact ( f );
+            uc3_038_ftpc_on_fact ( f );
             break;
         case UNICARD_NET_FACT_DNS_OK:
         case UNICARD_NET_FACT_DNS_FAIL:
@@ -1030,6 +1036,7 @@ void uc3_038_net_detach ( void ) {
     uc3_038_tcp_detach ( );
     uc3_038_netgame_detach ( );
     uc3_038_cloud_detach ( );
+    uc3_038_ftpc_detach ( );
     uc3_038_dns_detach ( );
     if ( s_sink_on ) unicard_net_host_set_sink ( NULL, NULL );
     s_sink_on = 0;
@@ -1043,6 +1050,7 @@ void uc3_038_net_power_on ( st_UNICARD_FF *vol ) {
     uc3_038_tcp_power_on ( );
     uc3_038_netgame_power_on ( );
     uc3_038_cloud_power_on ( );
+    uc3_038_ftpc_power_on ( vol );  /* fw 0.38 emuFTPC_init */
     memset ( &s_net, 0, sizeof ( s_net ) );
     /* MAC: karta 00:1C:EE + 3 bajty z čísla čipu STM32; emulátor má pevné nuly
      * (vědomá odchylka, devdoc/unicard/firmware-moduly.md). */
@@ -1188,6 +1196,7 @@ void uc3_038_net_state_save ( GByteArray *out ) {
 
     uc3_038_netgame_state_save ( out );
     uc3_038_cloud_state_save ( out );
+    uc3_038_ftpc_state_save ( out );
 }
 
 
@@ -1242,6 +1251,7 @@ void uc3_038_net_state_load ( st_UNICARD_STATE_R *r ) {
 
     uc3_038_netgame_state_load ( r );
     uc3_038_cloud_state_load ( r );
+    uc3_038_ftpc_state_load ( r );
 
     /* spojení a dotazy ověřit u vrstvy hostitele až při příštím vstupu do sítě:
      * záznam vstupů obnoví stav vrstvy až po načtení snapshotu */

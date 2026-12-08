@@ -424,6 +424,13 @@ extern "C" {
 #define UC3_038_DNS_OWNER_CLOUD     2
     /** @brief Vlastník položky tabulky DNS: NTP (callback uc3_038_net_ntp_dns_found(), emu_DNS.c ntp_dns_found). */
 #define UC3_038_DNS_OWNER_NTP       3
+    /** @brief fw 0.38: vlastník položky tabulky DNS: klient FTP (callback uc3_038_ftpc_dns_found()). */
+#define UC3_038_DNS_OWNER_FTP       4
+
+    /** @brief fw 0.38 emuCLOUD_buffer: buffer výpisu cloudu (UC3_038_CLOUD_LIST_MAX), půjčuje si ho klient FTP. */
+    extern char* uc3_038_cloud_buffer ( void );
+    /** @brief fw 0.38 emuCLOUD_busy: běží požadavek MZ (ne kontrola cloudu). */
+    extern int uc3_038_cloud_busy ( void );
 
     /**
      * @brief emu_DNS.c ntp_dns_found: odpověď DNS na jméno serveru NTP.

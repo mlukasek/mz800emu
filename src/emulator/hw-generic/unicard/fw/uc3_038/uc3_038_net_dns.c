@@ -52,6 +52,7 @@
 
 #include "uc3_038_net.h"
 #include "uc3_038_net_int.h"
+#include "uc3_038_ftpc.h"
 
 
 /** @brief Počet položek tabulky DNS (lwIP DNS_TABLE_SIZE, výchozí 4). */
@@ -178,6 +179,7 @@ int uc3_038_ipaddr_aton ( const char *cp, uint8_t out[4] ) {
  */
 static void dns_owner_found ( uint8_t owner, const uint8_t *addr ) {
     if ( owner == UC3_038_DNS_OWNER_CLOUD ) uc3_038_cloud_dns_found ( addr );
+    else if ( owner == UC3_038_DNS_OWNER_FTP ) uc3_038_ftpc_dns_found ( addr );     /* fw 0.38 */
     else if ( owner == UC3_038_DNS_OWNER_NTP ) uc3_038_net_ntp_dns_found ( addr );
     else uc3_038_netgame_dns_found ( addr );
 }

@@ -76,6 +76,7 @@
 #include "uc3_038_net.h"
 #include "uc3_038_srom.h"
 #include "uc3_038_opencpu.h"
+#include "uc3_038_ftpc.h"
 
 
 /* ------------------------------------------------------------------------
@@ -223,9 +224,10 @@
 #define UC_INFO_RESTART     0x0040      /**< RESTART 9Bh. */
 #define UC_INFO_CLOUD       0x0080      /**< Svazek cloud: (FILELIST, READDIR, OPEN, COPY), LISTVOL 90h. */
 #define UC_INFO_RKEY        0x0100      /**< Vzdálené klávesy RKEY 9Ch (interrupt.c, příkaz shellu KEY; fw 0.37). */
+#define UC_INFO_FTP         0x0200      /**< fw 0.38: svazek ftp: (emu_FTPC.c, /unicard/ftp.cfg). */
 /** @brief Příznaky, které karta hlásí v INFO bajtech 8 a 9 (odvozeno z použití; zdroj bez komentáře). */
 #define UC_INFO_FLAGS       ( UC_INFO_SEEK | UC_INFO_LFN | UC_INFO_EJECT_OK | UC_INFO_MOUNTS | UC_INFO_COPY | UC_INFO_CONFIG | \
-                              UC_INFO_RESTART | UC_INFO_CLOUD | UC_INFO_RKEY )
+                              UC_INFO_RESTART | UC_INFO_CLOUD | UC_INFO_RKEY | UC_INFO_FTP )
 #define UC_INFO_BOARD_MK3B  0x01        /**< INFO [1]: Unicard mk3b. */
 /** @} */
 
@@ -270,6 +272,12 @@
 /** @brief cloud: COPY z cloudu na SD (stažení rovnou do cíle). */
 #define CLOUD_OP_COPY       3
 /** @brief Soubor, do kterého OPEN z cloudu stahuje. */
+/** @brief fw 0.38: COPY ze SD na ftp: (nahrání, zdroj v g_copy_in). */
+#define CLOUD_OP_PUT        4
+/** @brief fw 0.38: MKDIR, UNLINK, RENAME na ftp: (g_cloud_cmd). */
+#define CLOUD_OP_CMD        5
+/** @brief fw 0.38: STAT na ftp: (výpis nadřazeného adresáře, v něm jméno g_cloud_dst). */
+#define CLOUD_OP_STAT       6
 #define CLOUD_CACHE         "/unicard/cloud.tmp"
 
 #define PARAM_BUFFER_SIZE   255         /**< Velikost bufferu parametrů a výstupu příkazu (odvozeno z použití: buf_byte[]). */
@@ -398,6 +406,10 @@ static const char *g_cloud_dst;
 static uint8_t g_cloud_mode;
 /** @brief Další záznam ve výpisu (posun v textu uc3_038_cloud_list_text()). */
 static uint16_t g_cloud_pos;
+/** @brief fw 0.38: požadavek (a jeho výpis) patří klientovi FTP (uc3_038_ftpc.c). */
+static uint8_t g_cloud_ftp;
+/** @brief fw 0.38: CLOUD_OP_CMD, jeho příkaz (cmdMKDIR, cmdUNLINK, cmdRENAME). */
+static uint8_t g_cloud_cmd;
 
 /* GETCONFIG */
 #define CFG_FILE_MAX    REPO_BUF_SIZE   /**< Největší konfigurační soubor: 4 KB, větší = FR_DENIED (komentář nad GETCONFIG ve zdroji). */
@@ -825,6 +837,10 @@ static int cloud_is_path ( const char *path ) {
 static void pack_lfn ( uint8_t *dst, const char *name );
 static void open_file ( const char *path );
 static int fs_in_use ( const char *path );
+static void ftp_start_put ( const char *src, const char *dst );
+static void ftp_start_cmd ( uint8_t cmd, uint8_t what, const char *path, const char *path2 );
+static void ftp_start_stat ( char *path );
+static void stat_out ( void );
 
 
 /**
@@ -857,7 +873,9 @@ static void cloud_wait ( uint8_t op ) {
 
 /** @brief cloud_start_dir: výpis na pozadí, pak záznamy z cloud_dir_next(). @param path Cesta `cloud:/...`. */
 static void cloud_start_dir ( const char *path ) {
-    int r = uc3_038_cloud_list ( path );
+    int r;
+    g_cloud_ftp = (uint8_t) uc3_038_ftpc_is_path ( path );        /* fw 0.38 */
+    r = g_cloud_ftp ? uc3_038_ftpc_list ( path ) : uc3_038_cloud_list ( path );
     if ( r ) {
         cloud_error ( r, FR_OK );
         return;
@@ -887,7 +905,8 @@ static void cloud_get ( const char *src, const char *dst, uint8_t op ) {
         MZFrepo.ff_res = (uint8_t) unicard_ff_open ( &g_vol, &g_copy_out, dst, FA_WRITE | FA_CREATE_ALWAYS );
     }
     if ( FR_OK != MZFrepo.ff_res ) return;
-    r = uc3_038_cloud_get ( src, &g_copy_out );
+    g_cloud_ftp = (uint8_t) uc3_038_ftpc_is_path ( src );         /* fw 0.38 */
+    r = g_cloud_ftp ? uc3_038_ftpc_get ( src, &g_copy_out ) : uc3_038_cloud_get ( src, &g_copy_out );
     if ( r ) {
         unicard_ff_close ( &g_copy_out );
         unicard_ff_fil_forget ( &g_copy_out );
@@ -912,10 +931,157 @@ static void cloud_start_open ( const char *path ) {
 }
 
 
+/** @brief fw 0.38 ftp_start_put: COPY ze SD na ftp:: zdroj otevřený, nahrání na pozadí. @param src Zdroj. @param dst Cíl. */
+static void ftp_start_put ( const char *src, const char *dst ) {
+    int r;
+    MZFrepo.ff_res = (uint8_t) unicard_ff_open ( &g_vol, &g_copy_in, src, FA_READ );
+    if ( FR_OK != MZFrepo.ff_res ) return;
+    g_cloud_ftp = 1;
+    r = uc3_038_ftpc_put ( dst, &g_copy_in );
+    if ( r ) {
+        unicard_ff_close ( &g_copy_in );
+        unicard_ff_fil_forget ( &g_copy_in );
+        cloud_error ( r, FR_OK );
+        return;
+    }
+    cloud_wait ( CLOUD_OP_PUT );
+}
+
+
+/**
+ * @brief fw 0.38 ftp_start_cmd: MKDIR, UNLINK, RENAME na ftp: na pozadí.
+ * @param cmd Příkaz, který bude hotový. @param what UC3_038_FTPC_*. @param path Cesta. @param path2 Nová cesta (RENAME).
+ */
+static void ftp_start_cmd ( uint8_t cmd, uint8_t what, const char *path, const char *path2 ) {
+    int r;
+    g_cloud_ftp = 1;
+    r = uc3_038_ftpc_cmd ( what, path, path2 );
+    if ( r ) {
+        cloud_error ( r, FR_OK );
+        return;
+    }
+    g_cloud_cmd = cmd;
+    cloud_wait ( CLOUD_OP_CMD );
+}
+
+
+/**
+ * @brief fw 0.38 ftp_start_stat: STAT na ftp: na pozadí (UC-UniMgr docs/api.md 4.10): čerstvý výpis nadřazeného
+ * adresáře (otázka na přepsání, velikost po nahrání), jméno v něm hledá ftp_stat_done(). Jméno zůstane
+ * v MZFrepo.buf_byte (ostatní příkazy se mezitím odmítnou). "ftp:/" je adresář hned.
+ * @param path Cesta (mění se: konec nadřazeného adresáře).
+ */
+static void ftp_start_stat ( char *path ) {
+    char *s = path + 4, *name;
+    const char *parent = path;
+    size_t len;
+    int r;
+    while ( '/' == *s ) s++;
+    len = strlen ( s );
+    while ( len && ( '/' == s[len - 1] ) ) s[--len] = 0;
+    if ( !len ) {
+        memset ( MZFrepo.buf_byte, 0, 22 );
+        MZFrepo.buf_byte[8] = 0x10;     /* AM_DIR */
+        pack_lfn ( &MZFrepo.buf_byte[22], "" );
+        stat_out ( );
+        return;
+    }
+    name = strrchr ( s, '/' );
+    if ( name ) {
+        *name++ = 0;                    /* path = nadřazený adresář */
+    } else {
+        name = s;                       /* server: v seznamu serverů */
+        parent = "ftp:/";
+    }
+    g_cloud_ftp = 1;
+    r = uc3_038_ftpc_list ( parent );
+    if ( r ) {
+        cloud_error ( r, FR_OK );
+        return;
+    }
+    g_cloud_dst = name;
+    cloud_wait ( CLOUD_OP_STAT );
+}
+
+
+/**
+ * @brief fw 0.38 cloud_finfo: FILINFO jména záznamu výpisu ("jméno[/]" 0Dh "velikost" 0Dh) do out: datum 0,
+ * 8.3 začátek jména.
+ * @param name Záznam. @param out 23 + FF_MAX_LFN bajtů.
+ */
+static void cloud_finfo ( const char *name, uint8_t *out ) {
+    uint8_t nl = 0;
+    uint32_t size;
+    char lfn[FF_MAX_LFN];
+    while ( name[nl] != 0x0d ) nl++;
+    size = (uint32_t) strtoul ( &name[nl + 1], NULL, 10 );
+    memset ( out, 0, 22 );
+    /* fsize (little endian jako memcpy na Cortex-M4), fdate a ftime 0 */
+    out[0] = (uint8_t) size;
+    out[1] = (uint8_t) ( size >> 8 );
+    out[2] = (uint8_t) ( size >> 16 );
+    out[3] = (uint8_t) ( size >> 24 );
+    if ( nl && '/' == name[nl - 1] ) {
+        out[8] = 0x10;                  /* AM_DIR */
+        nl--;
+    } else {
+        out[8] = 0x20;                  /* AM_ARC */
+    }
+    memcpy ( &out[9], name, ( nl > 12 ) ? 12 : nl );   /* 8.3: začátek jména */
+    if ( nl > FF_MAX_LFN - 1 ) nl = FF_MAX_LFN - 1;
+    memcpy ( lfn, name, nl );
+    lfn[nl] = 0;
+    pack_lfn ( &out[22], lfn );
+}
+
+
+/** @brief fw 0.38 stat_out: FILINFO v MZFrepo.buf_byte jako výstup STAT. */
+static void stat_out ( void ) {
+    MZFrepo.cmd = cmdSTAT;
+    MZFrepo.buf = MZFrepo.buf_byte;
+    MZFrepo.buf_count = 23 + FF_MAX_LFN;
+    MZFrepo.cmd_phase = phsDOUTRQ;
+    MZFrepo.ff_res = FR_OK;
+    MZFrepo.sts_err = false;
+}
+
+
+/** @brief fw 0.38 ftp_stat_done: výpis je tu, jméno v něm (napřed přesně, pak bez ohledu na velikost), jinak FR_NO_FILE. */
+static void ftp_stat_done ( void ) {
+    uint16_t len, e;
+    const char *t = uc3_038_ftpc_list_text ( &len ), *found = NULL;
+    size_t want = strlen ( g_cloud_dst );
+    uint8_t pass, n;
+
+    for ( pass = 0; ( pass < 2 ) && !found; pass++ ) {
+        for ( e = 0; e < len; ) {
+            const char *nm = &t[e];
+            size_t nl = 0;
+            n = 0;
+            while ( ( e < len ) && ( n < 2 ) ) if ( 0x0d == t[e++] ) n++;
+            if ( n < 2 ) break;
+            while ( nm[nl] != 0x0d ) nl++;
+            if ( nl && ( '/' == nm[nl - 1] ) ) nl--;
+            if ( ( nl == want ) && !( pass ? strncasecmp ( nm, g_cloud_dst, nl ) : strncmp ( nm, g_cloud_dst, nl ) ) ) {
+                found = nm;
+                break;
+            }
+        }
+    }
+    MZFrepo.cmd = cmdSTAT;
+    if ( !found ) {
+        cloud_error ( UC3_038_CLOUD_ERR_FS, FR_NO_FILE );
+        return;
+    }
+    cloud_finfo ( found, MZFrepo.buf_byte );
+    stat_out ( );
+}
+
+
 /** @brief cloud_dir_next: další záznam výpisu do filebuf; na konci proud končí (stav bit 2). */
 static void cloud_dir_next ( void ) {
     uint16_t len, e, n = 0;
-    const char *t = uc3_038_cloud_list_text ( &len );
+    const char *t = g_cloud_ftp ? uc3_038_ftpc_list_text ( &len ) : uc3_038_cloud_list_text ( &len );
     const char *name = &t[g_cloud_pos];
 
     MZFrepo.cmd = g_dir_filelist_mode ? cmdFILELIST : cmdREADDIR;
@@ -931,28 +1097,7 @@ static void cloud_dir_next ( void ) {
         MZFrepo.filebuf = (uint8_t *) name;
         MZFrepo.filebuf_count = (uint8_t) ( ( e - g_cloud_pos > 255 ) ? 255 : e - g_cloud_pos );
     } else {
-        uint8_t nl = 0;
-        uint32_t size;
-        char lfn[FF_MAX_LFN];
-        while ( name[nl] != 0x0d ) nl++;
-        size = (uint32_t) strtoul ( &name[nl + 1], NULL, 10 );
-        memset ( MZFrepo.filebuf_byte, 0, 22 );
-        /* fsize (little endian jako memcpy na Cortex-M4), fdate a ftime 0 */
-        MZFrepo.filebuf_byte[0] = (uint8_t) size;
-        MZFrepo.filebuf_byte[1] = (uint8_t) ( size >> 8 );
-        MZFrepo.filebuf_byte[2] = (uint8_t) ( size >> 16 );
-        MZFrepo.filebuf_byte[3] = (uint8_t) ( size >> 24 );
-        if ( nl && '/' == name[nl - 1] ) {
-            MZFrepo.filebuf_byte[8] = 0x10;     /* AM_DIR */
-            nl--;
-        } else {
-            MZFrepo.filebuf_byte[8] = 0x20;     /* AM_ARC */
-        }
-        memcpy ( &MZFrepo.filebuf_byte[9], name, ( nl > 12 ) ? 12 : nl );   /* 8.3: začátek jména */
-        if ( nl > FF_MAX_LFN - 1 ) nl = FF_MAX_LFN - 1;
-        memcpy ( lfn, name, nl );
-        lfn[nl] = 0;
-        pack_lfn ( &MZFrepo.filebuf_byte[22], lfn );
+        cloud_finfo ( name, MZFrepo.filebuf_byte );     /* fw 0.38: společné se STAT na ftp: */
         MZFrepo.filebuf = MZFrepo.filebuf_byte;
         MZFrepo.filebuf_count = 23 + FF_MAX_LFN;
     }
@@ -968,7 +1113,7 @@ static void cloud_dir_next ( void ) {
  * COPY hotovo, OPEN otevře CLOUD_CACHE v režimu z příkazu.
  */
 static void cloud_async ( void ) {
-    int r = uc3_038_cloud_result ( );
+    int r = g_cloud_ftp ? uc3_038_ftpc_result ( ) : uc3_038_cloud_result ( );
     uint8_t op = g_cloud_op;
     uint8_t fr;
 
@@ -984,9 +1129,40 @@ static void cloud_async ( void ) {
         cloud_dir_next ( );
         return;
     }
+    if ( CLOUD_OP_STAT == op ) {                /* fw 0.38 */
+        if ( r ) {
+            cloud_error ( r, FR_OK );
+            return;
+        }
+        ftp_stat_done ( );
+        return;
+    }
+    if ( CLOUD_OP_CMD == op ) {                 /* fw 0.38 */
+        if ( r ) {
+            cloud_error ( r, FR_OK );
+            return;
+        }
+        MZFrepo.cmd = g_cloud_cmd;
+        MZFrepo.ff_res = FR_OK;
+        MZFrepo.sts_err = false;
+        return;
+    }
+    if ( CLOUD_OP_PUT == op ) {                 /* fw 0.38 */
+        fr = (uint8_t) unicard_ff_close ( &g_copy_in );
+        unicard_ff_fil_forget ( &g_copy_in );
+        if ( UC3_038_CLOUD_ERR_FS == r ) fr = (uint8_t) uc3_038_ftpc_fresult ( );
+        if ( r ) {
+            cloud_error ( r, fr );
+            return;
+        }
+        MZFrepo.cmd = cmdCOPY;
+        MZFrepo.ff_res = FR_OK;
+        MZFrepo.sts_err = false;
+        return;
+    }
     fr = (uint8_t) unicard_ff_close ( &g_copy_out );
     unicard_ff_fil_forget ( &g_copy_out );
-    if ( UC3_038_CLOUD_ERR_FS == r ) fr = uc3_038_cloud_fresult ( );
+    if ( UC3_038_CLOUD_ERR_FS == r ) fr = g_cloud_ftp ? (uint8_t) uc3_038_ftpc_fresult ( ) : uc3_038_cloud_fresult ( );
     else if ( !r && ( FR_OK != fr ) ) r = UC3_038_CLOUD_ERR_FS;
     if ( r ) {
         unicard_ff_unlink ( &g_vol, g_cloud_dst );
@@ -1010,11 +1186,16 @@ static void cloud_async ( void ) {
 /** @brief cloud_cancel: STORNO nebo RESET během požadavku; nedokončený soubor se smaže. */
 static void cloud_cancel ( void ) {
     if ( phsCLOUDWAIT != MZFrepo.cmd_phase ) return;
-    uc3_038_cloud_cancel ( );
+    if ( g_cloud_ftp ) uc3_038_ftpc_cancel ( );
+    else uc3_038_cloud_cancel ( );
     if ( ( CLOUD_OP_OPEN == g_cloud_op ) || ( CLOUD_OP_COPY == g_cloud_op ) ) {
         unicard_ff_close ( &g_copy_out );
         unicard_ff_fil_forget ( &g_copy_out );
         unicard_ff_unlink ( &g_vol, g_cloud_dst );
+    }
+    if ( CLOUD_OP_PUT == g_cloud_op ) {         /* fw 0.38 (server si nechá, co dostal) */
+        unicard_ff_close ( &g_copy_in );
+        unicard_ff_fil_forget ( &g_copy_in );
     }
     g_cloud_op = 0;
     MZFrepo.cmd_phase = phsDONE;
@@ -1188,7 +1369,7 @@ static void do_cmdOPEN ( uint8_t cmd_phase ) {
         MZFrepo.cmd_phase = phsDONE;
         MZFrepo.buf = MZFrepo.buf_byte + 1;
         MZFrepo.file_mode = MZFrepo.buf_byte[0];
-        if ( cloud_is_path ( (char*) MZFrepo.buf ) ) {
+        if ( cloud_is_path ( (char*) MZFrepo.buf ) || uc3_038_ftpc_is_path ( (char*) MZFrepo.buf ) ) {
             cloud_start_open ( (char*) MZFrepo.buf );   /* stažení na pozadí, pak open_file(CLOUD_CACHE) */
             return;
         }
@@ -1217,7 +1398,7 @@ static void do_cmdREADDIR ( uint8_t cmd_phase ) {
     } else if ( phsPARAMOK == cmd_phase ) {
         MZFrepo.cmd_phase = phsDONE;
         g_cloud_dir = 0;
-        if ( cloud_is_path ( (char*) MZFrepo.buf_byte ) ) {
+        if ( cloud_is_path ( (char*) MZFrepo.buf_byte ) || uc3_038_ftpc_is_path ( (char*) MZFrepo.buf_byte ) ) {
             cloud_start_dir ( (char*) MZFrepo.buf_byte );  /* výpis na pozadí, pak záznamy z cloud_dir_next() */
             return;
         }
@@ -1275,6 +1456,12 @@ static void do_cmd_path ( uint8_t cmd_phase, FRESULT ( *fn ) ( st_UNICARD_FF*, c
         InputParams ( cmd_phase, 0 );
     } else {
         MZFrepo.cmd_phase = phsDONE;
+        /* fw 0.38: MKDIR (MKD) a UNLINK (DELE, adresář RMD) na ftp: na pozadí */
+        if ( ( ( cmdMKDIR == MZFrepo.cmd ) || ( cmdUNLINK == MZFrepo.cmd ) ) && uc3_038_ftpc_is_path ( (char*) MZFrepo.buf_byte ) ) {
+            ftp_start_cmd ( MZFrepo.cmd, ( cmdMKDIR == MZFrepo.cmd ) ? UC3_038_FTPC_MKD : UC3_038_FTPC_DELE,
+                            (char*) MZFrepo.buf_byte, NULL );
+            return;
+        }
         MZFrepo.ff_res = (uint8_t) fn ( &g_vol, (char*) MZFrepo.buf_byte );
         if ( FR_OK != MZFrepo.ff_res ) return;
         MZFrepo.sts_err = false;
@@ -1290,6 +1477,10 @@ static void do_cmdRENAME ( uint8_t cmd_phase ) {
     } else {
         MZFrepo.cmd_phase = phsDONE;
         MZFrepo.buf = MZFrepo.buf_byte + strlen ( (char*) MZFrepo.buf_byte ) + 1;
+        if ( uc3_038_ftpc_is_path ( (char*) MZFrepo.buf_byte ) ) {    /* fw 0.38: RNFR, RNTO na tomtéž serveru */
+            ftp_start_cmd ( cmdRENAME, UC3_038_FTPC_REN, (char*) MZFrepo.buf_byte, (char*) MZFrepo.buf );
+            return;
+        }
         if ( fs_in_use ( (char*) MZFrepo.buf_byte ) ) {
             MZFrepo.ff_res = FR_LOCKED; /* fw 0.38: připojený obraz disku si nechá jméno */
             return;
@@ -1407,6 +1598,10 @@ static void do_cmdSTAT ( uint8_t cmd_phase ) {
     } else {
         st_UNICARD_FF_FILINFO finfo;
         MZFrepo.cmd_phase = phsDONE;
+        if ( uc3_038_ftpc_is_path ( (char*) MZFrepo.buf_byte ) ) {
+            ftp_start_stat ( (char*) MZFrepo.buf_byte );    /* fw 0.38: na pozadí, z výpisu adresáře */
+            return;
+        }
         MZFrepo.ff_res = (uint8_t) unicard_ff_stat ( &g_vol, (char*) MZFrepo.buf_byte, &finfo );
         if ( FR_OK != MZFrepo.ff_res ) return;
         unicard_ff_filinfo_pack22 ( &finfo, MZFrepo.buf_byte );
@@ -2309,11 +2504,16 @@ static void do_cmdCOPY ( uint8_t cmd_phase ) {
             MZFrepo.ff_res = FR_DENIED;
             return;
         }
+        if ( uc3_038_ftpc_is_path ( dst ) ) {   /* fw 0.38: nahrání; ne mezi dvěma vzdálenými svazky */
+            if ( cloud_is_path ( src ) || uc3_038_ftpc_is_path ( src ) ) MZFrepo.ff_res = FR_DENIED;
+            else ftp_start_put ( src, dst );
+            return;
+        }
         if ( cloud_is_path ( dst ) ) {
             MZFrepo.ff_res = FR_WRITE_PROTECTED;
             return;
         }
-        if ( cloud_is_path ( src ) ) {
+        if ( cloud_is_path ( src ) || uc3_038_ftpc_is_path ( src ) ) {
             /* stažení rovnou do cíle, na pozadí */
             cloud_get ( src, dst, CLOUD_OP_COPY );
             return;
@@ -3286,6 +3486,7 @@ static void emu_MZFREPO_write ( int i_addroffset, uint8_t io_data ) {
             break;
         case cmdLISTVOL:
             strcpy ( (char*) MZFrepo.buf_byte, uc3_038_net_cloud_available ( ) ? "sd:\rcloud:\r" : "sd:\r" );
+            if ( uc3_038_ftpc_available ( ) ) strcat ( (char*) MZFrepo.buf_byte, "ftp:\r" );  /* fw 0.38 */
             MZFrepo.buf = MZFrepo.buf_byte;
             MZFrepo.buf_count = (uint8_t) strlen ( (char*) MZFrepo.buf_byte );
             MZFrepo.cmd_phase = phsDOUTRQ;
@@ -3451,7 +3652,7 @@ static uint8_t emu_MZFREPO_read ( int i_addroffset ) {
             } else if ( g_copy_active ) {
                 io_data = copy_percent ( );
             } else if ( phsCLOUDWAIT == MZFrepo.cmd_phase ) {
-                io_data = uc3_038_cloud_percent ( );    /* průběh stahování z cloudu */
+                io_data = g_cloud_ftp ? uc3_038_ftpc_percent ( ) : uc3_038_cloud_percent ( );    /* průběh stahování */
             } else if ( ( phsDOUTRQ == MZFrepo.cmd_phase ) || ( phsPARAMRQ == MZFrepo.cmd_phase ) ) {
                 io_data = MZFrepo.buf_count;
             } else if ( g_cfg_active ) {
@@ -3616,6 +3817,8 @@ void uc3_038_repo_power_off ( void ) {
         unicard_ff_close ( &g_copy_out );
     } else if ( ( CLOUD_OP_OPEN == g_cloud_op ) || ( CLOUD_OP_COPY == g_cloud_op ) ) {
         unicard_ff_close ( &g_copy_out );   /* stahování z cloudu */
+    } else if ( CLOUD_OP_PUT == g_cloud_op ) {
+        unicard_ff_close ( &g_copy_in );    /* nahrání na ftp: */
     }
     unicard_ff_fil_forget ( &g_copy_in );
     unicard_ff_fil_forget ( &g_copy_out );
@@ -3631,6 +3834,11 @@ void uc3_038_repo_power_off ( void ) {
 
 st_UNICARD_FF_FIL* uc3_038_repo_cloud_fil ( void ) {
     return &g_copy_out;
+}
+
+
+st_UNICARD_FF_FIL* uc3_038_repo_copy_in_fil ( void ) {
+    return &g_copy_in;
 }
 
 
@@ -3675,6 +3883,8 @@ static void repo_power_on_init ( void ) {
     g_cloud_dst = NULL;
     g_cloud_mode = 0;
     g_cloud_pos = 0;
+    g_cloud_ftp = 0;
+    g_cloud_cmd = 0;
     g_cfg_count = 0;
     g_mounts_unit = 0;
     g_param_format = "";
@@ -3878,6 +4088,8 @@ void uc3_038_repo_state_save ( GByteArray *out ) {
     unicard_state_put_u8 ( out, g_cloud_mode );
     unicard_state_put_u16 ( out, g_cloud_pos );
     unicard_state_put_u32 ( out, state_off ( MZFrepo.filebuf, cl_text, UC3_038_CLOUD_LIST_MAX ) );
+    unicard_state_put_u8 ( out, g_cloud_ftp );      /* fw 0.38 */
+    unicard_state_put_u8 ( out, g_cloud_cmd );
 
     unicard_state_put_u16 ( out, g_cfg_pos );
     unicard_state_put_u16 ( out, g_cfg_len );
@@ -4033,7 +4245,9 @@ int uc3_038_repo_state_load ( st_UNICARD_STATE_R *r ) {
         const char *cl_text = uc3_038_cloud_list_text ( &cl_len );
         MZFrepo.filebuf = (uint8_t *) cl_text + ( ( off > UC3_038_CLOUD_LIST_MAX ) ? UC3_038_CLOUD_LIST_MAX : off );
     }
-    if ( g_cloud_op > CLOUD_OP_COPY || g_cloud_pos > UC3_038_CLOUD_LIST_MAX
+    g_cloud_ftp = unicard_state_get_u8 ( r ) ? 1 : 0;      /* fw 0.38 */
+    g_cloud_cmd = unicard_state_get_u8 ( r );
+    if ( g_cloud_op > CLOUD_OP_STAT || g_cloud_pos > UC3_038_CLOUD_LIST_MAX
          || ( ( phsCLOUDWAIT == MZFrepo.cmd_phase ) != ( g_cloud_op != 0 ) )
          || ( ( ( CLOUD_OP_OPEN == g_cloud_op ) || ( CLOUD_OP_COPY == g_cloud_op ) ) && !g_cloud_dst ) ) {
         r->err = 1;

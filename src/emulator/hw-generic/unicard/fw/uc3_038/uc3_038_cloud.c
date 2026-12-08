@@ -62,6 +62,7 @@
 #include "uc3_038_net.h"
 #include "uc3_038_net_int.h"
 #include "uc3_038_repo.h"
+#include "uc3_038_ftpc.h"
 
 
 /** @brief Krátké jméno stavu sítě. */
@@ -722,6 +723,7 @@ static int start ( uint8_t o, const char *what, const char *path ) {
         s_cl.st = ST_IDLE;
     }
     if ( s_cl.op != OP_NONE && s_cl.st != ST_DONE ) return UC3_038_CLOUD_ERR_BUSY;
+    if ( uc3_038_ftpc_busy ( ) ) return UC3_038_CLOUD_ERR_BUSY;     /* fw 0.38: klient FTP má list_buf */
     if ( !available ( ) ) return UC3_038_CLOUD_ERR_NOT_CONNECTED;
     if ( !make_url ( what, path ) ) return UC3_038_CLOUD_ERR_INVALID;
     s_cl.op = o;
@@ -830,6 +832,17 @@ const char* uc3_038_net_cloud_health ( void ) {
     uc3_038_net_sync ( );
     if ( !available ( ) ) return "OFF";
     return txt[s_cl.health & 3];
+}
+
+
+/* fw 0.38: svazek ftp: si půjčuje buffer výpisu; najednou jen jeden požadavek cloudu nebo FTP */
+char* uc3_038_cloud_buffer ( void ) {
+    return s_list_buf;
+}
+
+
+int uc3_038_cloud_busy ( void ) {
+    return ( s_cl.op != OP_NONE ) && ( s_cl.op != OP_CHECK ) && ( s_cl.st != ST_DONE );
 }
 
 

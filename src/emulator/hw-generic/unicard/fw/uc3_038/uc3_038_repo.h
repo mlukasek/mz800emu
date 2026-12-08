@@ -227,6 +227,9 @@ extern "C" {
      */
     extern st_UNICARD_FF_FIL* uc3_038_repo_cloud_fil ( void );
 
+    /** @brief fw 0.38: zdroj nahrání na ftp: (g_copy_in), pro stav klienta FTP. @return Soubor. */
+    extern st_UNICARD_FF_FIL* uc3_038_repo_copy_in_fil ( void );
+
 #ifdef __cplusplus
 }
 #endif
