@@ -22,10 +22,12 @@
 
 /**
  * @file uc3_038.c
- * @brief Modul firmwaru uc3 0.37 (Unicard mk3b, vydaný firmware pro MZ-800): popisovač a runtime na SD.
+ * @brief Modul firmwaru uc3 0.38 (Unicard mk3b, testovací verze 0.38b2 pro MZ-800): popisovač a runtime na SD.
  *
- * Firmware 0.37 vyšel jen pro MZ-800 (rozhodnutí R1). Chování repozitáře je
- * přenos zdrojáku vydané verze (unicard-mk3b `2feaff1`) v uc3_038_repo.c nad
+ * Kopie modulu uc3_037 (vydaná 0.37) se změnami firmwaru 0.38 (unicard-mk3b,
+ * větev martin_038, `73edc2c`; ve zdroji modulu označené "fw 0.38"). Jen pro
+ * MZ-800 jako 0.37. Chování repozitáře je přenos zdrojáku (0.37 `2feaff1`
+ * a změny 0.38) v uc3_038_repo.c nad
  * modelem FatFs unicard_ff, síť nad vrstvou hostitele (unicard_net_host.h)
  * v uc3_038_net.c, uc3_038_net_tcp.c a uc3_038_net_dns.c.
  *

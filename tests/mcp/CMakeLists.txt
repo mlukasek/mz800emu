@@ -984,6 +984,19 @@ if(Python3_FOUND)
         TIMEOUT 600
         SKIP_RETURN_CODE 77
     )
+    # Firmware Unicard uc3-0.38 (unicard-mk3b martin_038): verze 0.38b2 (REVD,
+    # INFO bajty 10 a 11) a pojistka připojených obrazů (UNLINK, RENAME, OPEN
+    # pro zápis a COPY přes obraz RAM disku a diskety = FR_LOCKED).
+    add_test(
+        NAME    mcp_unicard_038_guard
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_unicard_038_guard.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_unicard_038_guard PROPERTIES
+        LABELS  "e2e;mcp;pipe;unicard"
+        TIMEOUT 300
+    )
     # CLI volby disketových mechanik --fdd, --fdd<N>, --fdd-readonly:
     # vložení do FDC0 i FDC1, nahrazení disku z INI, zápis cesty do INI,
     # read-only jen pro běh; chyby voleb (kód 1) a chyby při inicializaci

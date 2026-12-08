@@ -19,16 +19,18 @@
  *
  * ---------------------------------------------------------------------------
  *
- * Přenos zdrojáku firmwaru Unicard mk3b 0.37 (repozitář unicard-mk3b, commit
- * 2feaff1, soubory src/emu_MZFREPO.c, src/interrupt.c, src/opencpu.c, src/utils.c,
- * src/USARTshell.c;
+ * Přenos zdrojáku firmwaru Unicard mk3b 0.38 (repozitář unicard-mk3b, větev
+ * martin_038, commit 73edc2c = 0.38b2 s pojistkou připojených obrazů a opravou
+ * MOUNT; základ je modul uc3_037 = 0.37, commit 2feaff1, a změny 0.38 jsou
+ * označené "fw 0.38"), soubory src/emu_MZFREPO.c, src/interrupt.c, src/opencpu.c,
+ * src/utils.c, src/USARTshell.c;
  * Copyright (c) 2009 Michal Hucik, (c) 2012 Bohumil Novacek, úpravy Martin
  * Lukasek; GPL). Přepis do emulátoru: rozhodnutí R8 plánu unicard-fw037.
  */
 
 /**
  * @file uc3_038_repo.c
- * @brief Firmware 0.37: repozitář karty (kontrakt v uc3_038_repo.h).
+ * @brief Firmware 0.38: repozitář karty (kontrakt v uc3_038_repo.h).
  *
  * Věrný přenos `emu_MZFREPO.c` (`2feaff1`) nad modelem FatFs unicard_ff:
  * stejné proměnné (MZFrepo, REPODISK 2 x 4 KB, fáze příkazu, ukazatel stavu),
@@ -61,8 +63,11 @@
 
 #include <glib.h>
 
+#include "mzarch/mzarch_config.h"
 #include "unicard/unicard.h"
 #include "unicard/unicard_ff.h"
+#include "fdc/fdc_fileid.h"
+#include "ramdisk/ramdisk.h"
 #include "gdg/gdg.h"
 #include "gdg/gdgclk.h"
 #include "uc3_038_repo.h"
@@ -271,8 +276,13 @@
 
 /** @brief version.h: APP_VER_MAJOR. */
 #define APP_VERSION         0
-/** @brief version.h: APP_VER_MINOR. */
-#define APP_REVISION        37
+/** @brief version.h: APP_VER_MINOR (fw 0.38). */
+#define APP_REVISION        38
+/**
+ * @brief version.h: APP_VER_PRE (fw 0.38): testovací sestavení další verze, písmeno a číslo za X.YY ("" = vydání).
+ * REV, REVD a GETCONFIG STATUS VERSION ukazují jen X.YY, příponu INFO (bajty 10 a 11) a shell REV.
+ */
+#define APP_VER_PRE         "b2"
 /** @brief version.h: APP_VER_PCTYPE (PCTYPE_MZ800). */
 #define APP_PC_TYPE         0
 /** @brief version.h: APP_VER_SUBTYPE. */
@@ -811,6 +821,7 @@ static int cloud_is_path ( const char *path ) {
 
 static void pack_lfn ( uint8_t *dst, const char *name );
 static void open_file ( const char *path );
+static int fs_in_use ( const char *path );
 
 
 /**
@@ -863,6 +874,10 @@ static void cloud_start_dir ( const char *path ) {
  */
 static void cloud_get ( const char *src, const char *dst, uint8_t op ) {
     int r;
+    if ( fs_in_use ( dst ) ) {
+        MZFrepo.ff_res = FR_LOCKED;     /* fw 0.38: ne přes připojený obraz disku */
+        return;
+    }
     MZFrepo.ff_res = (uint8_t) unicard_ff_open ( &g_vol, &g_copy_out, dst, FA_WRITE | FA_CREATE_ALWAYS );
     if ( ( FR_NO_PATH == MZFrepo.ff_res ) && ( dst == (const char *) CLOUD_CACHE ) ) {
         unicard_ff_mkdir ( &g_vol, "/unicard" );
@@ -1134,6 +1149,10 @@ static void do_cmdSEEK ( uint8_t cmd_phase ) {
 
 /** @brief open_file: otevře soubor v MZFrepo.file_mode a načte stránku 0. @param path Cesta. */
 static void open_file ( const char *path ) {
+    if ( ( MZFrepo.file_mode & FA_WRITE ) && fs_in_use ( path ) ) {
+        MZFrepo.ff_res = FR_LOCKED;     /* fw 0.38: připojený obraz disku se mimo jeho emulaci nezapisuje */
+        return;
+    }
     MZFrepo.ff_res = (uint8_t) unicard_ff_open ( &g_vol, &MZFrepo.fh, path,
                                                  ( MZFrepo.file_mode & 0xdf ) | ( ( MZFrepo.file_mode & FA_WRITE ) ? FA_READ : 0 ) );
     if ( FR_OK != MZFrepo.ff_res ) return;
@@ -1268,6 +1287,10 @@ static void do_cmdRENAME ( uint8_t cmd_phase ) {
     } else {
         MZFrepo.cmd_phase = phsDONE;
         MZFrepo.buf = MZFrepo.buf_byte + strlen ( (char*) MZFrepo.buf_byte ) + 1;
+        if ( fs_in_use ( (char*) MZFrepo.buf_byte ) ) {
+            MZFrepo.ff_res = FR_LOCKED; /* fw 0.38: připojený obraz disku si nechá jméno */
+            return;
+        }
         MZFrepo.ff_res = (uint8_t) unicard_ff_rename ( &g_vol, (char*) MZFrepo.buf_byte, (char*) MZFrepo.buf );
         if ( FR_OK != MZFrepo.ff_res ) return;
         MZFrepo.sts_err = false;
@@ -1503,6 +1526,76 @@ static char* unit_host ( const char *path ) {
         return NULL;
     }
     return host;
+}
+
+
+/**
+ * @brief fw 0.38 vfs.c fs_in_use(): drží karta soubor jako obraz disku (RAM disk, diskety 0 až 3, QD)?
+ *
+ * Smazání, přejmenování nebo přepsání by emulaci nechalo číst a zapisovat
+ * clustery, které FatFs dá jiným souborům (FF_FS_LOCK 0); firmware 0.38 proto
+ * UNLINK, RENAME, OPEN pro zápis, COPY na SD a stažení z cloud: (a ftp:) do
+ * takového souboru odmítne chybou FR_LOCKED. Číst ho jde. Karta soubor pozná
+ * podle svazku a prvního clusteru (jakýkoli zápis cesty, i alias 8.3),
+ * emulátor podle identity souboru na hostiteli (fdc_fileid). Chybějící
+ * a prázdný soubor (bez clusteru) se nepočítá.
+ * Odchylka: EMM a SASI emulátor nemá (MOUNT 6 a 7 jen zapíše cfg), jejich
+ * obrazy se nepočítají.
+ * @param path Cesta na kartě.
+ * @return 1 = obraz karty.
+ */
+static int fs_in_use ( const char *path ) {
+    st_UNICARD_FF_FIL f;
+    memset ( &f, 0, sizeof ( f ) );
+    if ( FR_OK != unicard_ff_open ( &g_vol, &f, path, FA_READ ) ) return 0;
+    uint32_t size = f.objsize;
+    unicard_ff_close ( &f );
+    if ( !size ) return 0;
+    char *host = unit_host ( path );
+    if ( !host ) return 0;
+    st_FDC_FILEID id;
+    memset ( &id, 0, sizeof ( id ) );
+    fdc_fileid_init ( &id, host );
+    g_free ( host );
+
+    char *held[6];
+    int n = 0;
+#if CFG_HWEXT_HAVE_RAMDISK
+    if ( s_units.ramdisk && g_ramdisk.std.ext_filepath ) held[n++] = g_strdup ( g_ramdisk.std.ext_filepath );
+#endif
+    for ( int u = 0; u < 4; u++ ) {
+        const char *p = ( s_units.fdc_owned & ( 1u << u ) ) ? unicard_managed_fdc_dsk_filepath ( u ) : NULL;
+        if ( p && *p ) held[n++] = g_strdup ( p );
+    }
+    if ( s_units.qd[0] && s_units.qd_card[0] ) {
+        char *qd = unit_host ( s_units.qd_card );
+        if ( qd ) held[n++] = qd;
+    }
+    int r = 0;
+    for ( int i = 0; i < n; i++ ) {
+        if ( !r ) {
+            st_FDC_FILEID h;
+            memset ( &h, 0, sizeof ( h ) );
+            fdc_fileid_init ( &h, held[i] );
+            r = fdc_fileid_same ( &id, &h ) ? 1 : 0;
+            fdc_fileid_clear ( &h );
+        }
+        g_free ( held[i] );
+    }
+    fdc_fileid_clear ( &id );
+    return r;
+}
+
+
+/**
+ * @brief UNLINK s pojistkou fw 0.38: připojený obraz disku nejde smazat (FR_LOCKED), nejdřív odpojit.
+ * @param vol Svazek.
+ * @param path Cesta.
+ * @return FRESULT.
+ */
+static FRESULT unlink_guarded ( st_UNICARD_FF *vol, const char *path ) {
+    if ( fs_in_use ( path ) ) return FR_LOCKED;
+    return unicard_ff_unlink ( vol, path );
 }
 
 
@@ -2222,6 +2315,10 @@ static void do_cmdCOPY ( uint8_t cmd_phase ) {
             cloud_get ( src, dst, CLOUD_OP_COPY );
             return;
         }
+        if ( fs_in_use ( dst ) ) {
+            MZFrepo.ff_res = FR_LOCKED; /* fw 0.38: ne přes připojený obraz disku */
+            return;
+        }
         MZFrepo.ff_res = (uint8_t) unicard_ff_open ( &g_vol, &g_copy_in, src, FA_READ );
         if ( FR_OK != MZFrepo.ff_res ) return;
         MZFrepo.ff_res = (uint8_t) unicard_ff_open ( &g_vol, &g_copy_out, dst, FA_WRITE | FA_CREATE_ALWAYS );
@@ -2700,7 +2797,7 @@ static void exec_paramok ( void ) {
         case cmdMOUNT: do_cmdMOUNT ( phsPARAMOK ); break;
         case cmdCHDIR: do_cmd_path ( phsPARAMOK, unicard_ff_chdir ); break;
         case cmdSTAT: do_cmdSTAT ( phsPARAMOK ); break;
-        case cmdUNLINK: do_cmd_path ( phsPARAMOK, unicard_ff_unlink ); break;
+        case cmdUNLINK: do_cmd_path ( phsPARAMOK, unlink_guarded ); break;
         case cmdCHMOD: do_cmdCHMOD ( phsPARAMOK ); break;
         case cmdUTIME: do_cmdUTIME ( phsPARAMOK ); break;
         case cmdRENAME: do_cmdRENAME ( phsPARAMOK ); break;
@@ -2961,7 +3058,7 @@ static void emu_MZFREPO_write ( int i_addroffset, uint8_t io_data ) {
             do_cmdSTAT ( phsSTART );
             break;
         case cmdUNLINK:
-            do_cmd_path ( phsSTART, unicard_ff_unlink );
+            do_cmd_path ( phsSTART, unlink_guarded );
             break;
         case cmdCHMOD:
             do_cmdCHMOD ( phsSTART );
@@ -3139,6 +3236,13 @@ static void emu_MZFREPO_write ( int i_addroffset, uint8_t io_data ) {
             MZFrepo.buf_byte[3] = uc3_038_net_info_byte3 ( );
             MZFrepo.buf_byte[8] = (uint8_t) ( UC_INFO_FLAGS & 0xff );
             MZFrepo.buf_byte[9] = (uint8_t) ( UC_INFO_FLAGS >> 8 );
+            {   /* fw 0.38: testovací sestavení, písmeno a číslo přípony (version.h APP_VER_PRE; vydání 0 a 0) */
+                const char *p = APP_VER_PRE;
+                unsigned n = 0;
+                if ( *p ) MZFrepo.buf_byte[10] = (uint8_t) *p++;
+                while ( *p >= '0' && *p <= '9' ) n = n * 10 + (unsigned) ( *p++ - '0' );
+                MZFrepo.buf_byte[11] = (uint8_t) n;
+            }
             MZFrepo.buf = MZFrepo.buf_byte;
             MZFrepo.buf_count = 16;
             MZFrepo.cmd_phase = phsDOUTRQ;
