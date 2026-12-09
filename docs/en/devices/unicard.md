@@ -525,6 +525,13 @@ and with the rate limits off (`MZ800EMU_UNICARD_NET_RATE=off`). Names from
 `MZ800EMU_UNICARD_NET_HOSTS` also work without offline mode (they are
 resolved without a query into the network).
 
+**MOUNT in the background of MZ-UniPi** (for tests of clients, uc3-0.38 only): with the environment variable
+`MZ800EMU_UNICARD_MOUNT_BG=N` (1-255) INFO reports the UC flag 0800h, and a MOUNT with the unit + 80h that
+succeeds shows status bit 6 (IN_PROGRESS, byte 2 the progress) for N more reads of status byte 0, then the
+result. The emulator mounts at once; where the card holds the next access in WAIT until the MOUNT is done, the
+emulator only ends the wait (any command but STSR, GDGSYNC and RKEY, any data access). Without the variable the
+card is the mk3b 0.38.
+
 ## Snapshots, step back and input recording
 
 Snapshots and step back save the state of the card (a command in progress,

@@ -225,6 +225,7 @@
 #define UC_INFO_CLOUD       0x0080      /**< Svazek cloud: (FILELIST, READDIR, OPEN, COPY), LISTVOL 90h. */
 #define UC_INFO_RKEY        0x0100      /**< Vzdálené klávesy RKEY 9Ch (interrupt.c, příkaz shellu KEY; fw 0.37). */
 #define UC_INFO_FTP         0x0200      /**< fw 0.38: svazek ftp: (emu_FTPC.c, /unicard/ftp.cfg). */
+#define UC_INFO_MOUNT_BG    0x0800      /**< MZ-UniPi: MOUNT na pozadí (jednotka + 80h); jen s MOUNT_BG_ENV, viz g_mount_bg. */
 /** @brief Příznaky, které karta hlásí v INFO bajtech 8 a 9 (odvozeno z použití; zdroj bez komentáře). */
 #define UC_INFO_FLAGS       ( UC_INFO_SEEK | UC_INFO_LFN | UC_INFO_EJECT_OK | UC_INFO_MOUNTS | UC_INFO_COPY | UC_INFO_CONFIG | \
                               UC_INFO_RESTART | UC_INFO_CLOUD | UC_INFO_RKEY | UC_INFO_FTP )
@@ -422,6 +423,24 @@ static char g_cfg_sec[16];
 static char g_cfg_cur[16];
 static uint8_t g_cfg_count;
 static uint8_t *g_cfg_ptr;
+
+/**
+ * @brief MOUNT na pozadí karty MZ-UniPi (příznak UC 0800h, jednotka + 80h; UC-UniMgr docs/api.md 4.4), jen pro testy
+ * klientů: s proměnnou prostředí MOUNT_BG_ENV = N (1-255) INFO hlásí 0800h a MOUNT s jednotkou + 80h, který prošel,
+ * ukazuje stavový bit 6 ještě N čtení stavového bajtu 0 (průběh v bajtu 2), pak výsledek. Emulátor MOUNT udělá
+ * hned; kde karta další přístup podrží ve WAIT do konce MOUNT, emulátor jen ukončí čekání (příkaz kromě STSR,
+ * GDGSYNC a RKEY, přístup na data). Chyba přijde hned bez bitu 6. Bez proměnné jako fw 0.38 (mk3b).
+ */
+#define MOUNT_BG_ENV "MZ800EMU_UNICARD_MOUNT_BG"
+static uint8_t g_mount_bg;      /**< Zbývající čtení stavu s bitem 6, 0 = nic neběží. */
+static uint8_t g_mount_bg_n;    /**< Jejich počet na začátku (průběh). */
+
+/** @brief mount_bg_reads: N z MOUNT_BG_ENV, 0 = MOUNT na pozadí karta neumí. */
+static uint8_t mount_bg_reads ( void ) {
+    const char *v = g_getenv ( MOUNT_BG_ENV );
+    long n = v ? strtol ( v, NULL, 10 ) : 0;
+    return (uint8_t) ( ( n < 0 ) ? 0 : ( n > 255 ) ? 255 : n );
+}
 
 /* RKEY (interrupt.c) */
 static uint8_t rkey_buf[RKEY_N];
@@ -2312,6 +2331,12 @@ static void do_cmdMOUNT ( uint8_t cmd_phase ) {
         MZFrepo.buf = MZFrepo.buf_byte + 1;
         MZFrepo.cmd_phase = phsDONE;
 
+        uint8_t bg = mount_bg_reads ( );                /* jednotka + 80h: na pozadí (MZ-UniPi, g_mount_bg) */
+        if ( bg && ( MZFrepo.buf_byte[0] & 0x80 ) ) {
+            MZFrepo.buf_byte[0] &= 0x7F;
+        } else {
+            bg = 0;
+        }
         if ( 7 < MZFrepo.buf_byte[0] ) {
             MZFrepo.sts_err = true;
             MZFrepo.err_code = UC_ERR_BAD_PARAM;
@@ -2389,12 +2414,14 @@ static void do_cmdMOUNT ( uint8_t cmd_phase ) {
         if ( -1 == reloaded ) {
             if ( MZFrepo.buf[0] == '\0' ) {
                 MZFrepo.sts_err = false;
+                g_mount_bg = g_mount_bg_n = bg;
                 return;
             }
             MZFrepo.sts_err = true;
             return;
         }
         MZFrepo.sts_err = false;
+        g_mount_bg = g_mount_bg_n = bg;         /* bit 6 ještě bg čtení stavu (MZ-UniPi zapisuje starý obraz) */
     }
 }
 
@@ -3442,7 +3469,7 @@ static void emu_MZFREPO_write ( int i_addroffset, uint8_t io_data ) {
             MZFrepo.buf_byte[1] = UC_INFO_BOARD_MK3B;
             MZFrepo.buf_byte[3] = uc3_038_net_info_byte3 ( );
             MZFrepo.buf_byte[8] = (uint8_t) ( UC_INFO_FLAGS & 0xff );
-            MZFrepo.buf_byte[9] = (uint8_t) ( UC_INFO_FLAGS >> 8 );
+            MZFrepo.buf_byte[9] = (uint8_t) ( ( UC_INFO_FLAGS | ( mount_bg_reads ( ) ? UC_INFO_MOUNT_BG : 0 ) ) >> 8 );
             {   /* fw 0.38: testovací sestavení, písmeno a číslo přípony (version.h APP_VER_PRE; vydání 0 a 0) */
                 const char *p = APP_VER_PRE;
                 unsigned n = 0;
@@ -3639,6 +3666,10 @@ static uint8_t emu_MZFREPO_read ( int i_addroffset ) {
                 if ( MZFrepo.size <= MZFrepo.offset ) io_data |= 0x20;
             }
             if ( phsNETWAIT == MZFrepo.cmd_phase ) io_data |= 0x40;
+            if ( g_mount_bg ) {
+                io_data |= 0x40;                /* MOUNT na pozadí: o čtení méně */
+                g_mount_bg--;
+            }
             if ( g_copy_active ) io_data |= 0x40;
             if ( phsCLOUDWAIT == MZFrepo.cmd_phase ) io_data |= 0x40;
             if ( true == MZFrepo.sts_err ) io_data |= 0x80;
@@ -3649,6 +3680,8 @@ static uint8_t emu_MZFREPO_read ( int i_addroffset ) {
         case 2:
             if ( true == MZFrepo.sts_err ) {
                 io_data = MZFrepo.err_code ? MZFrepo.err_code : ( ( FR_OK != MZFrepo.ff_res ) ? UC_ERR_FATFS : UC_ERR_NONE );
+            } else if ( g_mount_bg ) {                 /* MOUNT na pozadí: průběh podle čtení stavu */
+                io_data = (uint8_t) ( 99u * ( g_mount_bg_n - g_mount_bg ) / g_mount_bg_n );
             } else if ( g_copy_active ) {
                 io_data = copy_percent ( );
             } else if ( phsCLOUDWAIT == MZFrepo.cmd_phase ) {
@@ -3749,6 +3782,8 @@ void uc3_038_repo_write_ex ( en_UNICARD_FW_ADDR addr, uint8_t data, uint8_t addr
     rkey_req = 0;
     /* STSR a GDGSYNC na 50h rovnou v přerušení: tam se čte A8-A15 (EMU_high) */
     int fast = ( addr == UNICARD_FW_ADDR_CMD ) && ( ( data & 0xF7 ) == 0x03 );
+    if ( !( ( ( addr == UNICARD_FW_ADDR_CMD ) || ( addr == UNICARD_FW_ADDR_CMD_MIRROR ) ) && ( ( data & 0xF7 ) == 0x03 ) ) )
+        g_mount_bg = 0;         /* MZ-UniPi by přístup podržel do konce MOUNT na pozadí: ten je tu hotový */
     if ( fast ) s_emu_high = addr_hi;
     emu_MZFREPO_write ( (int) addr, data );
     after_access ( );
@@ -3771,6 +3806,8 @@ uint8_t uc3_038_repo_read ( en_UNICARD_FW_ADDR addr ) {
         return 0xCD;
     }
     uint32_t busy = uc3_038_opencpu_busy_cpu ( );
+    if ( ( ( addr == UNICARD_FW_ADDR_DATA ) && !rkey_req ) || ( addr == UNICARD_FW_ADDR_DATA_MIRROR ) )
+        g_mount_bg = 0;         /* (MOUNT na pozadí: viz zápis) */
     if ( addr == UNICARD_FW_ADDR_DATA ) {
         /* interrupt.c iordEMU: RKEY a rychlé čtení souboru jen na 51h */
         if ( rkey_req ) {

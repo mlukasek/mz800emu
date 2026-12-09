@@ -481,6 +481,12 @@ pak skončí stavem `FAIL`. Testy emulátoru běží v režimu offline všechny
 a s vypnutými limity četnosti (`MZ800EMU_UNICARD_NET_RATE=off`). Jména z `MZ800EMU_UNICARD_NET_HOSTS` platí i bez režimu offline
 (přeloží se bez dotazu do sítě).
 
+**MOUNT na pozadí karty MZ-UniPi** (pro testy klientů, jen uc3-0.38): s proměnnou prostředí
+`MZ800EMU_UNICARD_MOUNT_BG=N` (1–255) INFO hlásí příznak UC 0800h a MOUNT s jednotkou + 80h, který prošel, ukazuje
+stavový bit 6 (IN_PROGRESS, bajt 2 průběh) ještě N čtení stavového bajtu 0, pak výsledek. Emulátor připojí hned; kde
+karta další přístup podrží ve WAIT do konce MOUNT, emulátor jen ukončí čekání (každý příkaz kromě STSR, GDGSYNC
+a RKEY, každý přístup na data). Bez proměnné je karta mk3b 0.38.
+
 ## Snapshot, krok zpět a záznam vstupů
 
 Snapshot a krok zpět ukládají stav karty (rozpracovaný příkaz, otevřený
