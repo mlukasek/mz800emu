@@ -532,6 +532,19 @@ result. The emulator mounts at once; where the card holds the next access in WAI
 emulator only ends the wait (any command but STSR, GDGSYNC and RKEY, any data access). Without the variable the
 card is the mk3b 0.38.
 
+**The SD card with the PC (MZ-UniPi)** (for tests of clients, uc3-0.38 only): with the environment variable
+`MZ800EMU_UNICARD_SD_PC=file` INFO reports the UC flag 1000h, and byte 12 bit 0 = 1 while the file exists (the PC
+has the SD card over the USB-C). Meanwhile the commands that use the SD card end at once with error 6 and FRESULT 3
+(FR_NOT_READY), as on a card without its SD card: FILELIST, READDIR, NEXT, CHDIR, GETCWD, GETFREE, STAT, MKDIR,
+UNLINK, RENAME, CHMOD, UTIME, OPEN, SEEK, TRUNC, SYNC, TELL, SIZE, MOUNT with a path, COPY, GETCONFIG of a section
+from a file and SETCONFIG (a command with parameters takes them, then ends), and every read and write of the data
+of a file or a directory. An open file and directory are closed as soon as the emulator notices (a command or a
+frame). The volumes `cloud:` and `ftp:` still list, and `ftp:` does STAT, MKDIR, UNLINK and RENAME; OPEN and COPY
+do not work (they go through the SD card). The other commands (RESET, RESTART, STSR, STORNO, REV, REVD, INFO, RTC,
+RKEY, MOUNTS, LISTVOL, GETCONFIG STATUS, CLOSE, MOUNT with an empty path, TCP, DNS, NET, OpenCPU) work as usual and
+the units stay. When the file is gone, everything works again at once. Without the variable the card is the mk3b
+0.38.
+
 ## Snapshots, step back and input recording
 
 Snapshots and step back save the state of the card (a command in progress,

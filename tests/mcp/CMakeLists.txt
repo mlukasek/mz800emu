@@ -1011,6 +1011,19 @@ if(Python3_FOUND)
         LABELS  "e2e;mcp;pipe;unicard"
         TIMEOUT 300
     )
+    # SD karta u PC karty MZ-UniPi pro testy klientů (MZ800EMU_UNICARD_SD_PC,
+    # uc3-0.38): INFO příznak 1000h a bajt 12, příkazy se SD kartou 6/3
+    # (FR_NOT_READY), otevřený soubor a adresář zavřené, bez souboru zase vše.
+    add_test(
+        NAME    mcp_unicard_038_sdpc
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test_unicard_038_sdpc.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(mcp_unicard_038_sdpc PROPERTIES
+        LABELS  "e2e;mcp;pipe;unicard"
+        TIMEOUT 300
+    )
     # CLI volby disketových mechanik --fdd, --fdd<N>, --fdd-readonly:
     # vložení do FDC0 i FDC1, nahrazení disku z INI, zápis cesty do INI,
     # read-only jen pro běh; chyby voleb (kód 1) a chyby při inicializaci

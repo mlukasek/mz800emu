@@ -226,10 +226,12 @@
 #define UC_INFO_RKEY        0x0100      /**< Vzdálené klávesy RKEY 9Ch (interrupt.c, příkaz shellu KEY; fw 0.37). */
 #define UC_INFO_FTP         0x0200      /**< fw 0.38: svazek ftp: (emu_FTPC.c, /unicard/ftp.cfg). */
 #define UC_INFO_MOUNT_BG    0x0800      /**< MZ-UniPi: MOUNT na pozadí (jednotka + 80h); jen s MOUNT_BG_ENV, viz g_mount_bg. */
+#define UC_INFO_SD_PC       0x1000      /**< MZ-UniPi: SD karta může být u PC (INFO [12] bit 0); jen s SD_PC_ENV, viz g_sd_pc. */
 /** @brief Příznaky, které karta hlásí v INFO bajtech 8 a 9 (odvozeno z použití; zdroj bez komentáře). */
 #define UC_INFO_FLAGS       ( UC_INFO_SEEK | UC_INFO_LFN | UC_INFO_EJECT_OK | UC_INFO_MOUNTS | UC_INFO_COPY | UC_INFO_CONFIG | \
                               UC_INFO_RESTART | UC_INFO_CLOUD | UC_INFO_RKEY | UC_INFO_FTP )
 #define UC_INFO_BOARD_MK3B  0x01        /**< INFO [1]: Unicard mk3b. */
+#define UC_INFO12_SD_PC     0x01        /**< INFO [12] bit 0 (MZ-UniPi): SD karta je teď u PC; jen s SD_PC_ENV. */
 /** @} */
 
 /**
@@ -442,6 +444,25 @@ static uint8_t mount_bg_reads ( void ) {
     return (uint8_t) ( ( n < 0 ) ? 0 : ( n > 255 ) ? 255 : n );
 }
 
+/**
+ * @brief SD karta u PC karty MZ-UniPi (příznak UC 1000h, INFO bajt 12 bit 0; UniPi dává SD kartu PC přes USB-C),
+ * jen pro testy klientů: s proměnnou prostředí SD_PC_ENV = cesta souboru INFO hlásí 1000h a bajt 12 bit 0 = 1,
+ * dokud soubor existuje. Mezitím příkazy se SD kartou hned končí chybou 6 s FRESULT 3 (FR_NOT_READY, jako FatFs
+ * karty bez média; seznam v sd_pc_needs_sd()): příkaz s parametry je přijme a pak skončí. Přístup na data souboru
+ * nebo adresáře taky. Otevřený soubor a adresář repozitáře se zavřou, jakmile to emulátor zjistí (sd_pc_poll():
+ * každý příkaz kromě STSR a GDGSYNC, každý snímek); karta je zavře při předání SD. Když soubor zmizí, všechno jde
+ * hned zase (karta SD připojí znovu a jednotky obnoví, emulátor je má pořád). Stav je soubor, snapshot nic nového
+ * neukládá. Bez proměnné (nebo prázdné) jako fw 0.38 (mk3b).
+ */
+#define SD_PC_ENV "MZ800EMU_UNICARD_SD_PC"
+static uint8_t g_sd_pc;         /**< SD karta je u PC (soubor existoval při poslední kontrole sd_pc_poll()). */
+
+/** @brief sd_pc_file: soubor z SD_PC_ENV, NULL = SD kartu k PC karta nedává. */
+static const char* sd_pc_file ( void ) {
+    const char *v = g_getenv ( SD_PC_ENV );
+    return ( v && *v ) ? v : NULL;
+}
+
 /* RKEY (interrupt.c) */
 static uint8_t rkey_buf[RKEY_N];
 static uint8_t rkey_r;      /**< Čtení z fronty rkey_buf (interrupt.c 2feaff1; odvozeno z použití). */
@@ -650,6 +671,7 @@ static uint8_t repo_write1 ( uint8_t sync1 ) {
  * @return 1 = obslouženo.
  */
 static int emu_MZFREPO_read_interrupt ( uint8_t *io_data ) {
+    if ( g_sd_pc ) return 0;        /* SD karta u PC (MZ-UniPi): chyba hlavní smyčkou */
     if ( phsDOUTRQ == MZFrepo.cmd_phase ) return 0;
     if ( MZFrepo.dh.fs ) return 0;
     if ( !( MZFrepo.fh.fs ) ) return 0;
@@ -850,6 +872,86 @@ static void CloseDir ( void ) {
 /** @brief emuCLOUD_is_path: cesta "cloud:". @param path Cesta. @return 1 ano. */
 static int cloud_is_path ( const char *path ) {
     return uc3_038_cloud_is_path ( path );
+}
+
+
+/**
+ * @brief sd_pc_poll: je SD karta u PC (soubor SD_PC_ENV existuje)? Když ano, zavře soubor a adresář repozitáře na SD
+ * (karta je zavře při předání SD; změněná stránka cache se napřed zapíše jako při CLOSE). Proud GETCONFIG a výpis
+ * cloud: nebo ftp: zůstanou (jsou v paměti karty).
+ */
+static void sd_pc_poll ( void ) {
+    const char *f = sd_pc_file ( );
+    g_sd_pc = (uint8_t) ( f && g_file_test ( f, G_FILE_TEST_EXISTS ) );
+    if ( !g_sd_pc ) return;
+    if ( MZFrepo.dh.fs ) unicard_ff_closedir ( &MZFrepo.dh );
+    if ( MZFrepo.fh.fs ) {
+        emu_RAMDISC_fsync ( );
+        unicard_ff_close ( &MZFrepo.fh );
+        unicard_ff_fil_forget ( &MZFrepo.fh );
+        MZFrepo.file_mode = 0x00;
+        MZFrepo.size = 0;
+    }
+}
+
+
+/** @brief sd_pc_error: chyba 6 s FRESULT 3 (FR_NOT_READY), jako FatFs karty bez SD karty; fázi nemění. */
+static void sd_pc_error ( void ) {
+    MZFrepo.sts_err = true;
+    MZFrepo.err_code = UC_ERR_NONE;     /* = 6 FATFS s FRESULT v bajtu 3 */
+    MZFrepo.ff_res = FR_NOT_READY;
+}
+
+
+/**
+ * @brief sd_pc_needs_sd: potřebuje příkaz MZFrepo.cmd SD kartu (SD karta u PC: chyba 6/3)?
+ *
+ * phsSTART: příkazy bez parametrů (GETFREE, GETCWD, NEXT, TRUNC, SYNC, TELL, SIZE). phsPARAMOK: příkazy s parametry
+ * v buf_byte: CHDIR, CHMOD, UTIME, OPEN (i cloud: a ftp:, stahují do CLOUD_CACHE na SD), SEEK, COPY (jedna strana
+ * je vždy na SD), SETCONFIG, MOUNT s cestou (vysunutí jako obvykle), GETCONFIG kromě sekce STATUS; READDIR
+ * a FILELIST kromě cloud: a ftp:, STAT, UNLINK, MKDIR a RENAME kromě ftp: (SD nepotřebují). Ostatní (RESET,
+ * RESTART, STSR, STORNO, REV, REVD, INFO, RTC, MOUNTS, LISTVOL, CLOSE, TCP, DNS, NET, OpenCPU) jako obvykle.
+ * @param phase phsSTART nebo phsPARAMOK.
+ * @return 1 ano.
+ */
+static int sd_pc_needs_sd ( uint8_t phase ) {
+    const char *path = (const char*) MZFrepo.buf_byte;
+    if ( phsSTART == phase ) {
+        switch ( MZFrepo.cmd ) {
+            case cmdGETFREE:
+            case cmdGETCWD:
+            case cmdNEXT:
+            case cmdTRUNC:
+            case cmdSYNC:
+            case cmdTELL:
+            case cmdSIZE:
+                return 1;
+        }
+        return 0;
+    }
+    switch ( MZFrepo.cmd ) {
+        case cmdCHDIR:
+        case cmdCHMOD:
+        case cmdUTIME:
+        case cmdOPEN:
+        case cmdSEEK:
+        case cmdCOPY:
+        case cmdSETCONFIG:
+            return 1;
+        case cmdMOUNT:
+            return 0 != MZFrepo.buf_byte[1];
+        case cmdGETCONFIG:
+            return 0 != strcasecmp ( path, "STATUS" );
+        case cmdREADDIR:
+        case cmdFILELIST:
+            return !( cloud_is_path ( path ) || uc3_038_ftpc_is_path ( path ) );
+        case cmdSTAT:
+        case cmdUNLINK:
+        case cmdMKDIR:
+        case cmdRENAME:
+            return !uc3_038_ftpc_is_path ( path );
+    }
+    return 0;
 }
 
 
@@ -2193,6 +2295,8 @@ void uc3_038_repo_frame ( void ) {
     }
     /* LwIP_Periodic_Handle a kontrola linky z hlavní smyčky karty */
     uc3_038_net_frame ( );
+    /* MZ-UniPi: SD karta k PC i bez příkazu (otevřený soubor a adresář se zavřou) */
+    sd_pc_poll ( );
 }
 
 
@@ -3027,6 +3131,11 @@ static int net_is_cmd ( uint8_t c ) {
 
 /** @brief Spuštění příkazu po přijetí všech parametrů (switch v emu_MZFREPO_write). */
 static void exec_paramok ( void ) {
+    if ( g_sd_pc && sd_pc_needs_sd ( phsPARAMOK ) ) {  /* MZ-UniPi: SD karta u PC, parametry přijaté, hned 6/3 */
+        MZFrepo.cmd_phase = phsDONE;
+        sd_pc_error ( );
+        return;
+    }
     switch ( MZFrepo.cmd ) {
         case cmdMOUNT: do_cmdMOUNT ( phsPARAMOK ); break;
         case cmdCHDIR: do_cmd_path ( phsPARAMOK, unicard_ff_chdir ); break;
@@ -3122,6 +3231,9 @@ static void emu_MZFREPO_write ( int i_addroffset, uint8_t io_data ) {
                 MZFrepo.sts_err = false;
                 return;
             }
+        } else if ( g_sd_pc ) {
+            MZFrepo.cmd = cmdINTPUTC;   /* SD karta u PC (MZ-UniPi): soubor zavřený (sd_pc_poll()), 6/3 */
+            sd_pc_error ( );
         } else if ( MZFrepo.fh.fs ) {
             uint8_t put_val = io_data;
             MZFrepo.cmd = cmdINTPUTC;
@@ -3212,10 +3324,18 @@ static void emu_MZFREPO_write ( int i_addroffset, uint8_t io_data ) {
         MZFrepo.cmd_phase = phsDONE;
     }
 
+    sd_pc_poll ( );             /* MZ-UniPi: SD karta u PC? (SD_PC_ENV; i pro INFO) */
+
     MZFrepo.sts_err = true;
     MZFrepo.err_code = UC_ERR_NONE;
     MZFrepo.ff_res = FR_OK;
     MZFrepo.cmd = io_data;
+
+    if ( g_sd_pc && sd_pc_needs_sd ( phsSTART ) ) {    /* příkaz bez parametrů, který sahá na SD: hned 6/3 */
+        MZFrepo.cmd_phase = phsDONE;
+        sd_pc_error ( );
+        return;
+    }
 
     switch ( io_data ) {
         case cmdRESET:
@@ -3469,7 +3589,9 @@ static void emu_MZFREPO_write ( int i_addroffset, uint8_t io_data ) {
             MZFrepo.buf_byte[1] = UC_INFO_BOARD_MK3B;
             MZFrepo.buf_byte[3] = uc3_038_net_info_byte3 ( );
             MZFrepo.buf_byte[8] = (uint8_t) ( UC_INFO_FLAGS & 0xff );
-            MZFrepo.buf_byte[9] = (uint8_t) ( ( UC_INFO_FLAGS | ( mount_bg_reads ( ) ? UC_INFO_MOUNT_BG : 0 ) ) >> 8 );
+            MZFrepo.buf_byte[9] = (uint8_t) ( ( UC_INFO_FLAGS | ( mount_bg_reads ( ) ? UC_INFO_MOUNT_BG : 0 ) |
+                                                ( sd_pc_file ( ) ? UC_INFO_SD_PC : 0 ) ) >> 8 );
+            MZFrepo.buf_byte[12] = g_sd_pc ? UC_INFO12_SD_PC : 0;  /* MZ-UniPi: SD karta u PC (sd_pc_poll() výše) */
             {   /* fw 0.38: testovací sestavení, písmeno a číslo přípony (version.h APP_VER_PRE; vydání 0 a 0) */
                 const char *p = APP_VER_PRE;
                 unsigned n = 0;
@@ -3626,6 +3748,10 @@ static uint8_t emu_MZFREPO_read ( int i_addroffset ) {
             MZFrepo.filebuf_count--;
             MZFrepo.sts_err = false;
             if ( !MZFrepo.filebuf_count ) cloud_dir_next ( );
+        } else if ( g_sd_pc ) {
+            MZFrepo.cmd = cmdINTGETC;   /* SD karta u PC (MZ-UniPi): soubor a adresář zavřené (sd_pc_poll()), 6/3 */
+            sd_pc_error ( );
+            io_data = 0x00;
         } else if ( MZFrepo.dh.fs ) {
             uint8_t ret_val = MZFrepo.filebuf[0];
             if ( MZFrepo.cnv_cmd && g_dir_filelist_mode ) ret_val = ToSHASCII ( ret_val );
@@ -3928,6 +4054,7 @@ static void repo_power_on_init ( void ) {
     s_emu_high = 0;
     gdgsync_state = 0;
     gdgsync_value = 0;
+    g_sd_pc = 0;                /* SD karta u PC: znovu při dalším příkazu nebo snímku (sd_pc_poll()) */
 
     st_UNICARD_FF_PARAMS par = { FF_MAX_LFN, 852 };
     /* main.c init_periferii: f_mount, f_opendir("/"); neúspěch = chyba SD (SDERR) */

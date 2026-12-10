@@ -487,6 +487,17 @@ stavový bit 6 (IN_PROGRESS, bajt 2 průběh) ještě N čtení stavového bajtu
 karta další přístup podrží ve WAIT do konce MOUNT, emulátor jen ukončí čekání (každý příkaz kromě STSR, GDGSYNC
 a RKEY, každý přístup na data). Bez proměnné je karta mk3b 0.38.
 
+**SD karta u PC (MZ-UniPi)** (pro testy klientů, jen uc3-0.38): s proměnnou prostředí
+`MZ800EMU_UNICARD_SD_PC=soubor` INFO hlásí příznak UC 1000h a bajt 12 bit 0 = 1, dokud soubor existuje (SD kartu
+má PC přes USB-C). Mezitím příkazy se SD kartou hned končí chybou 6 s FRESULT 3 (FR_NOT_READY) jako na kartě bez SD
+karty: FILELIST, READDIR, NEXT, CHDIR, GETCWD, GETFREE, STAT, MKDIR, UNLINK, RENAME, CHMOD, UTIME, OPEN, SEEK, TRUNC,
+SYNC, TELL, SIZE, MOUNT s cestou, COPY, GETCONFIG sekce ze souboru a SETCONFIG (příkaz s parametry je přijme a pak
+skončí), i každé čtení a zápis dat souboru nebo adresáře. Otevřený soubor a adresář se zavřou, jakmile to emulátor
+zjistí (příkaz nebo snímek). Svazky `cloud:` a `ftp:` dál vypisují a `ftp:` umí STAT, MKDIR, UNLINK a RENAME; OPEN
+a COPY nejdou (vedou přes SD kartu). Ostatní příkazy (RESET, RESTART, STSR, STORNO, REV, REVD, INFO, RTC, RKEY,
+MOUNTS, LISTVOL, GETCONFIG STATUS, CLOSE, MOUNT s prázdnou cestou, TCP, DNS, NET, OpenCPU) jdou jako obvykle
+a jednotky zůstávají. Když soubor zmizí, všechno jde hned zase. Bez proměnné je karta mk3b 0.38.
+
 ## Snapshot, krok zpět a záznam vstupů
 
 Snapshot a krok zpět ukládají stav karty (rozpracovaný příkaz, otevřený
